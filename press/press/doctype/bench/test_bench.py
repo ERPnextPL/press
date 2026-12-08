@@ -334,6 +334,19 @@ class TestBench(FrappeTestCase):
 		self.assertFalse(bench2.memory_max)
 		self.assertFalse(bench2.memory_swap)
 
+	def test_release_group_min_bench_memory_survives_auto_scale(self):
+		bench = self._create_bench_with_n_sites_with_cpu_time(3, 5)
+		frappe.db.set_value("Server", bench.server, {"set_bench_memory_limits": True, "ram": 32000})
+		frappe.db.set_value("Release Group", bench.group, "min_bench_memory", 12288)
+
+		scale_workers()
+
+		bench.reload()
+		self.assertEqual(bench.memory_max, 12288)
+		self.assertEqual(bench.memory_high, 11264)
+		self.assertEqual(bench.memory_swap, 24576)
+		self.assertEqual(json.loads(bench.bench_config)["memory_max"], 12288)
+
 	def test_memory_limits_set_to_server_ram_when_skip_memory_limits_is_set(self):
 		bench1 = self._create_bench_with_n_sites_with_cpu_time(3, 5)
 		bench2 = self._create_bench_with_n_sites_with_cpu_time(3, 5)

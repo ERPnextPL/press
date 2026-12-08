@@ -392,7 +392,24 @@ class Bench(Document):
 			if self.memory_high > self.memory_max:
 				frappe.throw("Memory Max needs to be greater than Memory High")  # nosemgrep
 
+		self.apply_min_memory_limit()
 		bench_config.update(self.get_limits())
+
+	def apply_min_memory_limit(self):
+		"""Raise the limits to the Release Group's minimum. No limit (0) already satisfies it."""
+		if not self.memory_max:
+			return
+
+		minimum = frappe.db.get_value("Release Group", self.group, "min_bench_memory") or 0
+		if server_ram := self.max_possible_memory_limit:
+			minimum = min(minimum, server_ram)
+		if self.memory_max >= minimum:
+			return
+
+		self.memory_max = minimum
+		self.memory_high = max(self.memory_high, minimum - 1024)
+		if self.memory_swap != -1:
+			self.memory_swap = max(self.memory_swap, minimum * 2)
 
 	@cached_property
 	def max_possible_memory_high_limit(self):

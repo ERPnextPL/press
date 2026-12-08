@@ -131,6 +131,7 @@ class ReleaseGroup(Document, TagHelpers):
 		merge_all_rq_queues: DF.Check
 		merge_default_and_short_rq_queues: DF.Check
 		min_background_workers: DF.Int
+		min_bench_memory: DF.Int
 		min_gunicorn_workers: DF.Int
 		mounts: DF.Table[ReleaseGroupMount]
 		packages: DF.Table[ReleaseGroupPackage]
