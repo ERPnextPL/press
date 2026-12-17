@@ -306,6 +306,13 @@ class ValidationOutputParser(StepMixin):
 			self._succeed_step_if_finished(job)
 			return False
 
+		# The job can fail for reasons unrelated to validation (e.g. disk full while
+		# tarring the build context). Only treat it as a validation failure if the
+		# validation step itself failed.
+		if self._get_agent_step(job, "Run Validations", "status") != "Failure":
+			self._succeed_step_if_finished(job)
+			return False
+
 		pre_build_step = self.dcb.get_step("validate", "pre-build")
 		exception_info = self._get_agent_step(job, "Run Validations", "data")
 		if not exception_info:
@@ -315,6 +322,8 @@ class ValidationOutputParser(StepMixin):
 		# The output communication and parsing of the build failure.
 		assert isinstance(exception_info, str)
 		exception_info = json.loads(exception_info)
+		if not exception_info:
+			return False
 		# Invalid release handling is done in bulk however the first one is raised.
 		invalid_releases = exception_info.get("invalid_releases", [])
 		if invalid_releases:
