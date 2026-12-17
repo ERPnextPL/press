@@ -223,14 +223,28 @@ class TestDeployCandidateBuild(FrappeTestCase):
 		checkpoints = build._get_dockerfile_checkpoints(build._generate_dockerfile())
 		self.assertIn("setup-chromium", checkpoints)
 
-	def generate_dockerfile_with_app_cache(self, public: bool, no_cache: bool = False) -> str:
+	def test_group_with_app_cache_installs_apps_with_bench_get_app_when_the_asset_store_is_not_configured(
+		self, _mock_commit
+	):
+		dockerfile = self.generate_dockerfile_with_app_cache(public=True, asset_store_configured=False)
+		self.assertNotIn("COPY get_cached_app.py run_hooks.py* /usr/local/bin", dockerfile)
+		self.assertNotIn("source=stored_assets/", dockerfile)
+		self.assertIn("bench get-app file:///home/frappe/context/apps/erpnext", dockerfile)
+
+	def generate_dockerfile_with_app_cache(
+		self, public: bool, no_cache: bool = False, asset_store_configured: bool = True
+	) -> str:
 		frappe.set_user("Administrator")
 		apps = [create_test_app(), create_test_app("erpnext", "ERPNext")]
 		candidate = create_test_deploy_candidate(create_test_release_group(apps, public=public))
 		candidate.db_set("use_app_cache", 1)
 		build = create_test_deploy_candidate_build(candidate, no_cache=no_cache)
 		build.candidate._set_app_cached_flags()
-		return build._generate_dockerfile()
+		with patch(
+			"press.press.doctype.deploy_candidate_build.deploy_candidate_build.asset_store_is_configured",
+			return_value=asset_store_configured,
+		):
+			return build._generate_dockerfile()
 
 	def test_public_group_with_app_cache_installs_apps_through_the_asset_store(self, _mock_commit):
 		dockerfile = self.generate_dockerfile_with_app_cache(public=True)

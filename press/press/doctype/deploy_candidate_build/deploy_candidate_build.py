@@ -28,7 +28,7 @@ from frappe.utils import rounded, sbool
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 from press.agent import Agent
-from press.api.assets import get_asset_store_instructions
+from press.api.assets import asset_store_is_configured, get_asset_store_instructions
 from press.exceptions import ImageNotFoundInRegistry
 from press.press.doctype.deploy_candidate.deploy_notifications import (
 	create_build_failed_notification,
@@ -375,7 +375,7 @@ class DeployCandidateBuild(Document):
 
 	def uses_asset_store(self) -> bool:
 		"""Any group with Use App Cache downloads stored assets; only public groups upload them."""
-		return not self.no_cache and bool(self.candidate.use_app_cache)
+		return not self.no_cache and bool(self.candidate.use_app_cache) and asset_store_is_configured()
 
 	def add_patch_build_steps(self):
 		slugs = [

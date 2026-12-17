@@ -27,6 +27,12 @@ def _get_asset_store() -> tuple[Any, str]:
 	return client, settings.asset_store_bucket_name
 
 
+def asset_store_is_configured() -> bool:
+	"""Without a bucket and its key, the build has no stored assets to mount."""
+	settings: PressSettings = frappe.get_cached_doc("Press Settings")
+	return bool(settings.asset_store_bucket_name and settings.asset_store_access_key)
+
+
 def asset_exists(client: Any, bucket: str, file_name: str) -> bool:
 	try:
 		client.head_object(Bucket=bucket, Key=file_name)
