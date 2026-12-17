@@ -35,7 +35,7 @@
 								</Button>
 								<Button
 									:loading="$resources.googleLogin.loading"
-									@click="continueWithGoogle"
+									@click="$resources.googleLogin.submit()"
 								>
 									<div class="flex items-center">
 										<GoogleIcon class="w-4" />
@@ -163,6 +163,12 @@
 									variant="outline"
 									required
 								/>
+								<p
+									v-if="emailHasCapitalLetters"
+									class="mt-2 text-sm text-yellow-700"
+								>
+									The email you entered has capital letters
+								</p>
 								<!-- OAuth Authentication -->
 								<template v-if="isOauthLogin && !usePassword">
 									<Button class="mt-4" variant="solid" type="submit">
@@ -462,7 +468,6 @@
 
 <script>
 import LoginBox from '../components/auth/LoginBox.vue';
-import { getAnonymousId } from '@/telemetry/pulse.js';
 import GoogleIconSolid from '@/components/icons/GoogleIconSolid.vue';
 import GoogleIcon from '@/components/icons/GoogleIcon.vue';
 import { toast } from 'vue-sonner';
@@ -500,14 +505,6 @@ export default {
 			this.$pulse?.capture('signup_viewed', {
 				product: this.$route.query.product,
 			});
-		}
-		if (window.posthog?.__loaded) {
-			window.posthog.identify(this.email || window.posthog.get_distinct_id(), {
-				app: 'frappe_cloud',
-				action: 'login_signup',
-			});
-
-			window.posthog.startSessionRecording();
 		}
 		setInterval(() => {
 			if (this.otpResendCountdown > 0) {
@@ -553,7 +550,8 @@ export default {
 					email: this.email,
 					referrer: this.getReferrerIfAny(),
 					product: this.$route.query.product,
-					aid: getAnonymousId(),
+					aid: this.getAidIfAny(),
+					url_args: JSON.stringify(this.$route.query),
 				},
 				onSuccess(account_request) {
 					this.account_request = account_request;
@@ -622,7 +620,9 @@ export default {
 				onSuccess() {
 					this.otpSent = true;
 					this.otpResendCountdown = 30;
-					toast.success('Verification code sent to your email');
+					toast.success(
+						'If an account exists for this email, we sent it a verification code',
+					);
 				},
 				onError(err) {
 					toast.error(
@@ -658,7 +658,7 @@ export default {
 				makeParams() {
 					return {
 						product: this.$route.query.product,
-						aid: getAnonymousId(),
+						url_args: JSON.stringify(this.$route.query),
 					};
 				},
 				onSuccess(url) {
@@ -762,9 +762,6 @@ export default {
 				this.$resources.signup.submit();
 			}
 		},
-		continueWithGoogle() {
-			this.$resources.googleLogin.submit();
-		},
 
 		async checkTwoFactorAndLogin() {
 			await this.$resources.is2FAEnabled.submit(
@@ -835,6 +832,11 @@ export default {
 			const searchParams = new URLSearchParams(params);
 			return searchParams.get('referrer');
 		},
+		getAidIfAny() {
+			// Pulse anonymous id forwarded from the product website (?aid=…), so
+			// pre-signup browsing stitches to this account at team creation.
+			return new URLSearchParams(location.search).get('aid');
+		},
 		async login() {
 			await this.$session.login.submit(
 				{
@@ -872,7 +874,6 @@ export default {
 				window.location.href = redirect;
 				return;
 			}
-
 			try {
 				const route = await call('press.api.account.get_route_on_login');
 				const product = this.$route.query.product;
@@ -914,6 +915,9 @@ export default {
 		},
 		emailDomain() {
 			return this.email?.includes('@') ? this.email?.split('@').pop() : '';
+		},
+		emailHasCapitalLetters() {
+			return /[A-Z]/.test(this.email || '');
 		},
 		isOauthLogin() {
 			return (

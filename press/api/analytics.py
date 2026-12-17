@@ -12,22 +12,27 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, TypedDict, cast
 import frappe
 import frappe.utils
 import requests
-import sqlparse
 from elasticsearch import Elasticsearch
 from elasticsearch_dsl import A, Search
 from frappe import auth
+from frappe.query_builder import CustomFunction
+from frappe.query_builder.functions import Count, DateFormat
 from frappe.utils import (
 	convert_utc_to_timezone,
 	flt,
 	get_datetime,
+	get_system_timezone,
 )
 from frappe.utils.caching import redis_cache
 from frappe.utils.password import get_decrypted_password
 from pytz import timezone as pytz_timezone
 
+from press.access.actions import SiteActions
+from press.access.decorators import check_action
 from press.agent import Agent
 from press.api.site import protected
 from press.guards import site
+from press.mcp.whitelist import mcp_whitelist
 from press.press.doctype.site_plan.site_plan import get_plan_config
 from press.press.report.binary_log_browser.binary_log_browser import (
 	get_data as get_binary_log_data,
@@ -36,6 +41,7 @@ from press.press.report.mariadb_slow_queries.mariadb_slow_queries import (
 	execute,
 	normalize_query,
 )
+from press.utils.sql import format_sql
 
 if TYPE_CHECKING:
 	from collections.abc import Callable
@@ -127,6 +133,12 @@ MAX_NO_OF_PATHS: Final[int] = 10
 MAX_QUERIES: Final[int] = 25
 MAX_MAX_NO_OF_PATHS: Final[int] = 50
 
+# Elasticsearch groups slow queries by their raw text, and literals split one query
+# into many. Oversample, so that the top-N after normalization is not a set of duplicates.
+NORMALIZED_OVERSAMPLE: Final[int] = 10
+
+Week = CustomFunction("WEEK", ["date"])
+
 NICE_STEPS = [
 	1,
 	2,
@@ -167,6 +179,45 @@ def auto_timespan_timegrain(start: datetime, end: datetime, target_points: int =
 	interval = next((step for step in NICE_STEPS if step >= raw_interval), raw_interval)
 
 	return (total_seconds, interval)
+
+
+# All metrics relevant to the server charts (node_exporter, mariadb_exporter, ...)
+# are scraped every 60s, see press/playbooks/roles/prometheus/templates/prometheus.yml
+PROMETHEUS_SCRAPE_INTERVAL: Final[int] = 60
+
+
+def prometheus_timegrain(start: datetime, end: datetime, max_points: int = 500) -> int:
+	"""Step for a Prometheus range query, computed the way Grafana does.
+
+	Grafana sizes the step by the panel width in pixels (one point per pixel)
+	and never goes below the scrape interval. With only 60 points a 15 day
+	range gets an 8 hour step, and the rate() window that follows the step
+	averages every spike away. 500 points is about the width of a chart card.
+	"""
+	_, timegrain = auto_timespan_timegrain(start, end, max_points)
+	return max(timegrain, PROMETHEUS_SCRAPE_INTERVAL)
+
+
+def get_rate_interval(timegrain: int, scrape_interval: int = PROMETHEUS_SCRAPE_INTERVAL) -> int:
+	"""Lookback window to use inside rate()/increase() for range queries.
+
+	Prometheus' rate()/increase() need at least two samples within their window
+	to return a value. When the window is smaller than ~2x the scrape interval it
+	intermittently sees a single sample (depending on how the step grid aligns
+	with the scrape grid), so Prometheus returns no value for those steps. The
+	charts render the resulting gaps as spikes down to zero.
+
+	The step (timegrain) controls the chart resolution; this controls the rate()
+	window. Keeping them separate and ensuring the window always spans several
+	scrapes removes the gaps. This mirrors Grafana's ``$__rate_interval``.
+	"""
+	if timegrain <= 0:
+		return scrape_interval * 4
+	return max(timegrain + scrape_interval, scrape_interval * 4)
+
+
+SLOW_QUERY_LINES = 1000
+DEADLOCK_LOGS = 500
 
 
 def parse_iso_datetime(value: str | datetime) -> datetime:
@@ -242,7 +293,7 @@ class StackedGroupByChart:
 				"method_path",
 				"terms",
 				field=self.group_by_field,
-				size=self.max_no_of_paths,
+				size=self.terms_size,
 				order={"path_count": "desc"},
 			).bucket("histogram_of_method", self.histogram_of_method())
 			self.search.aggs["method_path"].bucket("path_count", self.count_of_values())
@@ -252,7 +303,7 @@ class StackedGroupByChart:
 				"method_path",
 				"terms",
 				field=self.group_by_field,
-				size=self.max_no_of_paths,
+				size=self.terms_size,
 				order={"outside_sum": "desc"},
 			).bucket("histogram_of_method", self.histogram_of_method()).bucket(
 				"sum_of_duration", self.sum_of_duration()
@@ -264,12 +315,16 @@ class StackedGroupByChart:
 				"method_path",
 				"terms",
 				field=self.group_by_field,
-				size=self.max_no_of_paths,
+				size=self.terms_size,
 				order={"outside_avg": "desc"},
 			).bucket("histogram_of_method", self.histogram_of_method()).bucket(
 				"avg_of_duration", self.avg_of_duration()
 			)
 			self.search.aggs["method_path"].bucket("outside_avg", self.avg_of_duration())
+
+	@property
+	def terms_size(self) -> int:
+		return self.max_no_of_paths
 
 	def histogram_of_method(self):
 		return A(
@@ -352,11 +407,10 @@ class StackedGroupByChart:
 		for path_bucket in aggs.method_path.buckets:
 			datasets.append(self.get_histogram_chart(path_bucket, labels))
 
-		if len(datasets) >= self.max_no_of_paths:
-			datasets.append(self.get_other_bucket(datasets, labels))
-
 		if self.normalize_slow_logs:
-			datasets = normalize_datasets(datasets)
+			datasets = self.get_normalized_datasets(datasets, aggs, labels)
+		elif len(datasets) >= self.terms_size:
+			datasets.append(self.get_other_bucket(datasets, labels))
 
 		labels = [convert_utc_to_timezone(label, self.timezone).replace(tzinfo=None) for label in labels]
 		return {
@@ -498,10 +552,45 @@ class SlowLogGroupByChart(StackedGroupByChart):
 		self,
 		normalize_slow_logs=False,
 		*args,
+		group_by_query=False,
 		**kwargs,
 	):
-		super().__init__(*args, **kwargs)
 		self.normalize_slow_logs = normalize_slow_logs
+		# A server chart groups by database (site) unless asked for the queries
+		self.group_by_query = group_by_query
+		super().__init__(*args, **kwargs)
+
+	@property
+	def terms_size(self) -> int:
+		if self.normalize_slow_logs:
+			return self.max_no_of_paths * NORMALIZED_OVERSAMPLE
+		return self.max_no_of_paths
+
+	def setup_search_aggs(self):
+		"""Aggregate all queries next to the top ones. The result gives the Other bucket."""
+		super().setup_search_aggs()
+		if not self.normalize_slow_logs:
+			return
+		histogram = self.search.aggs.bucket("histogram_of_method", self.histogram_of_method())
+		histogram.bucket("sum_of_duration", self.sum_of_duration())
+		# ponytail: averages do not subtract, so an average chart clamps Other to zero
+		histogram.bucket("avg_of_duration", self.avg_of_duration())
+
+	def get_normalized_datasets(self, datasets: list[Dataset], aggs, labels) -> list[Dataset]:
+		"""Merge the oversampled queries by normalized form, then keep the largest ones.
+
+		Other is all queries minus the ones the chart shows. The base class instead
+		runs a second search that excludes each query it shows. This search needs one
+		clause for each query, and normalization asks for ten times as many queries.
+		"""
+		merged = sorted(normalize_datasets(datasets), key=dataset_total, reverse=True)
+		top = merged[: self.max_no_of_paths]
+
+		aggs.key = "Other"
+		other = self.get_histogram_chart(aggs, labels)
+		for dataset in top:
+			other["values"] = subtract_values(other["values"], dataset["values"])
+		return [*top, other] if dataset_total(other) else top
 
 	def sum_of_duration(self):
 		return A("sum", field="event.duration")
@@ -509,34 +598,37 @@ class SlowLogGroupByChart(StackedGroupByChart):
 	def avg_of_duration(self):
 		return A("avg", field="event.duration")
 
+	@property
+	def groups_by_site(self) -> bool:
+		return ResourceType(self.resource_type) is ResourceType.SERVER and not self.group_by_query
+
 	def exclude_top_k_data(self, datasets):
-		if ResourceType(self.resource_type) is ResourceType.SITE:
-			for path in list(map(lambda x: x["path"], datasets)):
-				self.search = self.search.exclude("match_phrase", mysql__slowlog__query=path)
-		elif ResourceType(self.resource_type) is ResourceType.SERVER:
-			for path in list(map(lambda x: x["path"], datasets)):
-				self.search = self.search.exclude("match_phrase", mysql__slowlog__current_user=path)
+		field = self.group_by_field.replace(".", "__")
+		for path in list(map(lambda x: x["path"], datasets)):
+			self.search = self.search.exclude("match_phrase", **{field: path})
 
 	def setup_search_filters(self):
 		super().setup_search_filters()
 		self.search = self.search.exclude(
 			"wildcard",
-			mysql__slowlog__query="SELECT /\*!40001 SQL_NO_CACHE \*/*",  # noqa
+			mysql__slowlog__query=r"SELECT /\*!40001 SQL_NO_CACHE \*/*",
 		)
 		if ResourceType(self.resource_type) is ResourceType.SITE:
 			self.database_name = frappe.db.get_value("Site", self.name, "database_name")
 			if self.database_name:
 				self.search = self.search.filter("match", mysql__slowlog__current_user=self.database_name)
-			self.group_by_field = "mysql.slowlog.query"
 		elif ResourceType(self.resource_type) is ResourceType.SERVER:
 			self.search = self.search.filter("match", agent__name=self.name)
-			self.group_by_field = "mysql.slowlog.current_user"
+		self.group_by_field = "mysql.slowlog.current_user" if self.groups_by_site else "mysql.slowlog.query"
 
 	def run(self):
+		# Without a log server __init__ returns early and sets no filters
+		if not self.log_server:
+			return {"datasets": [], "labels": []}
 		if not self.database_name and ResourceType(self.resource_type) is ResourceType.SITE:
 			return {"datasets": [], "labels": []}
 		res = super().run()
-		if ResourceType(self.resource_type) is not ResourceType.SERVER:
+		if not self.groups_by_site:
 			return res
 		for path_data in res["datasets"]:
 			site_name = frappe.db.get_value(
@@ -686,9 +778,17 @@ def get_incoming_network_traffic(name: str, timezone: str, duration: str = "24h"
 	)
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Release Group")
 def get_memory_usage(name: str, timezone: str, duration: str = "24h"):
+	"""Bench group: memory usage of each of its bench containers.
+
+	Args:
+		name: The bench group's name, from list_documents on "Release Group".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		duration: How far back to look: "1h", "6h", "24h", "3d", "7d" or "15d".
+	"""
 	promql_query = 'sum by (name) (avg_over_time(container_memory_usage_bytes{{job="cadvisor", name=~"{benches}"}}[5m]) / 1024 / 1024 / 1024)'
 	return get_metrics(
 		promql_query=promql_query,
@@ -699,9 +799,17 @@ def get_memory_usage(name: str, timezone: str, duration: str = "24h"):
 	)
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Release Group")
 def get_cpu_usage(name: str, timezone: str, duration: str = "24h"):
+	"""Bench group: CPU usage of each of its bench containers.
+
+	Args:
+		name: The bench group's name, from list_documents on "Release Group".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		duration: How far back to look: "1h", "6h", "24h", "3d", "7d" or "15d".
+	"""
 	promql_query = (
 		'sum by (name) ( rate(container_cpu_usage_seconds_total{{job="cadvisor", name=~"{benches}"}}[5m]))'
 	)
@@ -714,10 +822,19 @@ def get_cpu_usage(name: str, timezone: str, duration: str = "24h"):
 	)
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 @redis_cache(ttl=15 * 60)
 def get(name: str, timezone: str, start: str, end: str):
+	"""Site: requests, request CPU time, the rate limit counter against the plan's limit, and uptime.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+	"""
 	start_dt = parse_iso_datetime(start)
 	end_dt = parse_iso_datetime(end)
 	_, timegrain = auto_timespan_timegrain(start_dt, end_dt)
@@ -825,11 +942,21 @@ def get_request_duration_by_path(
 	)
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 def get_average_request_duration_by_path(
 	name: str, timezone: str, start: str, end: str, max_no_of_paths: int = MAX_NO_OF_PATHS
 ):
+	"""Site: the request paths with the highest average duration.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+		max_no_of_paths: How many paths to return.
+	"""
 	start_dt = parse_iso_datetime(start)
 	end_dt = parse_iso_datetime(end)
 	timespan, timegrain = auto_timespan_timegrain(start_dt, end_dt)
@@ -848,11 +975,21 @@ def get_average_request_duration_by_path(
 	}
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 def get_request_count_by_ip(
 	name: str, timezone: str, start: str, end: str, max_no_of_paths: int = MAX_NO_OF_PATHS
 ):
+	"""Site: the client IPs that sent the most requests, over time. Use it to find a bot or scraper behind a load spike.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+		max_no_of_paths: How many IPs to return.
+	"""
 	start_dt = parse_iso_datetime(start)
 	end_dt = parse_iso_datetime(end)
 	timespan, timegrain = auto_timespan_timegrain(start_dt, end_dt)
@@ -863,11 +1000,21 @@ def get_request_count_by_ip(
 	}
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 def get_background_job_count_by_method(
 	name: str, timezone: str, start: str, end: str, max_no_of_paths: int = MAX_NO_OF_PATHS
 ):
+	"""Site: the background job methods that ran most often, over time.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+		max_no_of_paths: How many methods to return.
+	"""
 	start_dt = parse_iso_datetime(start)
 	end_dt = parse_iso_datetime(end)
 	timespan, timegrain = auto_timespan_timegrain(start_dt, end_dt)
@@ -878,11 +1025,21 @@ def get_background_job_count_by_method(
 	}
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 def get_background_job_duration_by_method(
 	name: str, timezone: str, start: str, end: str, max_no_of_paths: int = MAX_NO_OF_PATHS
 ):
+	"""Site: the background job methods that took the most time, with breakdowns of the slowest.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+		max_no_of_paths: How many methods to return.
+	"""
 	start_dt = parse_iso_datetime(start)
 	end_dt = parse_iso_datetime(end)
 	timespan, timegrain = auto_timespan_timegrain(start_dt, end_dt)
@@ -928,9 +1085,18 @@ def get_average_background_job_duration_by_method(
 	}
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 def get_background_job_usage(name: str, timezone: str, start: str, end: str):
+	"""Site: how many background jobs ran, and the CPU time they used, over time.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+	"""
 	start_dt = parse_iso_datetime(start)
 	end_dt = parse_iso_datetime(end)
 	_, timegrain = auto_timespan_timegrain(start_dt, end_dt)
@@ -941,10 +1107,19 @@ def get_background_job_usage(name: str, timezone: str, start: str, end: str):
 	}
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 @redis_cache(ttl=15 * 60)
 def daily_usage(name: str, timezone: str):
+	"""Site: the CPU time its requests used each day for the last 7 days, and the daily limit of its plan.
+
+	Use it when requests fail with 429, or the site is slow because it reached its plan's limit.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+	"""
 	timespan = 7 * 24 * 60 * 60
 	timegrain = 24 * 60 * 60
 
@@ -992,7 +1167,6 @@ def get_rounded_boundaries(timespan: int, timegrain: int, timezone: str = "UTC")
 	return rounded_time(start, timegrain), rounded_time(end, timegrain)
 
 
-@redis_cache(ttl=15 * 60)
 def get_rounded_boundary(dt: datetime, timegrain: int = 60):
 	"""
 	Floor a datetime to the previous interval boundary.
@@ -1011,6 +1185,17 @@ def get_rounded_boundary(dt: datetime, timegrain: int = 60):
 	floored_ts = ts - (ts % timegrain)
 
 	return datetime.fromtimestamp(floored_ts, tz=dt.tzinfo)
+
+
+def align_to_quarter_hour(start: datetime, end: datetime, timezone: str) -> tuple[datetime, datetime]:
+	"""Widen the range to the quarter-hour marks around it."""
+	local_start = start.astimezone(pytz_timezone(timezone))
+	local_end = end.astimezone(pytz_timezone(timezone))
+	return (
+		local_start.replace(minute=local_start.minute // 15 * 15, second=0, microsecond=0),
+		local_end.replace(minute=0, second=0, microsecond=0)
+		+ timedelta(minutes=(local_end.minute // 15 + 1) * 15),
+	)
 
 
 def get_uptime(site: str, timezone: str, start: datetime, end: datetime, timegrain: int):
@@ -1034,19 +1219,7 @@ def get_uptime(site: str, timezone: str, start: datetime, end: datetime, timegra
 	# if the difference is less than an hour, set timegrain to 1 min
 	elif int((end - start).total_seconds()) < 60 * 60:
 		timegrain = 60
-		local_end = end.astimezone(pytz_timezone(timezone))
-		# align end to next 15-minute interval if not already aligned
-		minutes = (local_end.minute // 15 + 1) * 15
-		if minutes == 60:
-			local_end = local_end.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-		else:
-			local_end = local_end.replace(minute=minutes, second=0, microsecond=0)
-		end = local_end
-		# align start to previous 15-minute interval if not already aligned
-		local_start = start.astimezone(pytz_timezone(timezone))
-		minutes = (local_start.minute // 15 - (1 if local_end.minute % 15 != 0 else 0)) * 15
-		local_start = local_end.replace(minute=minutes, second=0, microsecond=0)
-		start = local_start
+		start, end = align_to_quarter_hour(start, end, timezone)
 
 	query: dict[str, str | float] = {
 		"query": (
@@ -1074,6 +1247,14 @@ def get_uptime(site: str, timezone: str, start: datetime, end: datetime, timegra
 			)
 		)
 	return buckets
+
+
+def subtract_values(values: list, other: list) -> list:
+	return [max(flt(x) - flt(y), 0) for x, y in zip(values, other, strict=True)]
+
+
+def dataset_total(dataset: Dataset) -> float:
+	return sum(value for value in dataset["values"] if value)
 
 
 def normalize_datasets(datasets: list[Dataset]) -> list[Dataset]:
@@ -1158,6 +1339,7 @@ def get_background_job_by_(
 	).run()
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 def get_slow_logs_by_query(
@@ -1169,6 +1351,18 @@ def get_slow_logs_by_query(
 	normalize: bool = False,
 	max_no_of_paths: int = MAX_QUERIES,
 ):
+	"""Site: the slowest database queries, from the MariaDB slow query log.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		agg_type: "count" ranks by how often, "duration" by total time, "average_duration" by time per run.
+		timezone: An IANA time zone for the returned dates, such as "Asia/Kolkata".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+		normalize: Group queries that differ only in their values.
+		max_no_of_paths: How many queries to return.
+	"""
+	check_action("Site", name, SiteActions.DevTools)
 	start_dt = parse_iso_datetime(start)
 	end_dt = parse_iso_datetime(end)
 	timespan, timegrain = auto_timespan_timegrain(start_dt, end_dt)
@@ -1199,6 +1393,7 @@ def get_slow_logs(
 	resource_type: ResourceType = ResourceType.SITE,
 	normalize: bool = False,
 	max_no_of_paths: int = MAX_NO_OF_PATHS,
+	group_by_query: bool = False,
 ):
 	return SlowLogGroupByChart(
 		normalize,
@@ -1211,6 +1406,7 @@ def get_slow_logs(
 		timegrain,
 		resource_type,
 		max_no_of_paths,
+		group_by_query=group_by_query,
 	).run()
 
 
@@ -1544,10 +1740,30 @@ def get_current_cpu_usage_for_sites_on_server(server: str):
 	return result
 
 
+def request_log_window(date: str, start_time: str | None, end_time: str | None) -> dict:
+	"""The zoomed window when the dashboard sends one, else the whole day."""
+	if start_time and end_time:
+		return {
+			"gte": parse_iso_datetime(start_time).isoformat(),
+			"lte": parse_iso_datetime(end_time).isoformat(),
+		}
+	return {"gt": f"{date}||-1d/d", "lte": f"{date}||/d"}
+
+
 @frappe.whitelist()
 @protected("Site")
 @site.feature("monitor_access")
-def request_logs(site: str, timezone: str, date: str, sort: str | None = None, start: int = 0):
+def request_logs(
+	site: str,
+	timezone: str,
+	date: str,
+	sort: str | None = None,
+	start: int = 0,
+	start_time: str | None = None,
+	end_time: str | None = None,
+):
+	"""`start_time` and `end_time` (ISO) narrow the day to the window zoomed in on the histogram."""
+	check_action("Site", site, SiteActions.DevTools)
 	result: list[RequestLogData] = []
 	log_server = frappe.db.get_single_value("Press Settings", "log_server")
 	if not log_server:
@@ -1569,13 +1785,15 @@ def request_logs(site: str, timezone: str, date: str, sort: str | None = None, s
 	sort_key = sort if sort is not None else "CPU Time (Descending)"
 	sort_value = sort_options.get(sort_key, sort_options["CPU Time (Descending)"])
 
+	time_window = request_log_window(date, start_time, end_time)
+
 	query = {
 		"query": {
 			"bool": {
 				"filter": [
 					{"match_phrase": {"json.transaction_type": "request"}},
 					{"match_phrase": {"json.site": site}},
-					{"range": {"@timestamp": {"gt": f"{date}||-1d/d", "lte": f"{date}||/d"}}},
+					{"range": {"@timestamp": time_window}},
 				],
 				"must_not": [{"match_phrase": {"json.request.path": "/api/method/ping"}}],
 			}
@@ -1619,6 +1837,7 @@ def request_logs(site: str, timezone: str, date: str, sort: str | None = None, s
 def binary_logs(
 	site: str, start_time: datetime, end_time: datetime, pattern: str = ".*", max_lines: int = 4000
 ):
+	check_action("Site", site, SiteActions.DevTools)
 	filters = frappe._dict(
 		site=site,
 		database=frappe.db.get_value("Site", site, "database_name"),
@@ -1631,16 +1850,23 @@ def binary_logs(
 	return get_binary_log_data(filters)
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 @site.feature("monitor_access")
 def mariadb_processlist(site: str):
+	"""Site: the queries running in the site's database right now. Needs monitor access on the plan.
+
+	Args:
+		site: The site's name, such as "example.frappe.cloud".
+	"""
+	check_action("Site", site, SiteActions.DevTools)
 	site_doc: Site = frappe.get_doc("Site", site)  # type: ignore
 	agent = Agent(site_doc.server)
 	rows = agent.fetch_database_processes(site_doc)
 	for row in rows:
 		row["state"] = row["state"].capitalize()
-		row["query"] = sqlparse.format((row["query"] or "").strip(), keyword_case="upper", reindent=True)
+		row["query"] = format_sql(row["query"] or "")
 	return rows
 
 
@@ -1656,6 +1882,7 @@ def mariadb_slow_queries(
 	normalize_queries: bool = True,
 	analyze: bool = False,
 ):
+	check_action("Site", site, SiteActions.DevTools)
 	meta = frappe._dict(
 		{
 			"site": site,
@@ -1675,6 +1902,7 @@ def mariadb_slow_queries(
 @protected("Site")
 @site.feature("monitor_access")
 def deadlock_report(site: str, start_datetime: datetime, stop_datetime: datetime, max_log_size: int = 500):
+	check_action("Site", site, SiteActions.DevTools)
 	from press.press.report.mariadb_deadlock_browser.mariadb_deadlock_browser import (
 		execute,
 	)
@@ -1689,6 +1917,73 @@ def deadlock_report(site: str, start_datetime: datetime, stop_datetime: datetime
 	)
 	_, data = execute(filters=meta)
 	return data
+
+
+@mcp_whitelist()
+@frappe.whitelist()
+@protected("Site")
+@site.feature("monitor_access", site_key="name")
+def slow_queries(name: str, start: str, end: str, max_queries: int = 30) -> list[dict]:
+	"""Site: its database's slow queries in a window, with rows examined and sent, the values replaced by ?. Needs monitor access on the plan.
+
+	Use it to find a query that needs an index: many rows examined for few rows sent.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+		max_queries: How many queries to return, slowest in total first. 100 at most.
+	"""
+	result = mariadb_slow_queries(
+		site=name,
+		start_datetime=system_time(start),
+		stop_datetime=system_time(end),
+		max_lines=SLOW_QUERY_LINES,
+		normalize_queries=True,
+	)
+	rows = sorted(result["data"], key=lambda row: row["duration"], reverse=True)
+	# The example is a raw query, and its values are the site's data
+	return [
+		{key: value for key, value in row.items() if key != "example"}
+		for row in rows[: min(max(int(max_queries), 1), 100)]
+	]
+
+
+@mcp_whitelist()
+@frappe.whitelist()
+@protected("Site")
+@site.feature("monitor_access", site_key="name")
+def deadlocks(name: str, start: str, end: str) -> list[dict]:
+	"""Site: its database's deadlocks in a window. Each has the query that waited, the query holding the lock, and their tables, with the values replaced by ?. Needs monitor access on the plan.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+		start: Start of the window, ISO 8601, such as "2026-12-07T05:00:00Z".
+		end: End of the window, ISO 8601.
+	"""
+	rows = deadlock_report(
+		site=name,
+		start_datetime=parse_iso_datetime(start),
+		stop_datetime=parse_iso_datetime(end),
+		max_log_size=DEADLOCK_LOGS,
+	)
+	# The report gives each deadlock as the waiting row, the holding row and a blank row
+	return [
+		{"time": waiting["timestamp"], "waiting": deadlock_side(waiting), "holding": deadlock_side(holding)}
+		for waiting, holding in zip(rows[0::3], rows[1::3], strict=False)
+	]
+
+
+def deadlock_side(row: dict) -> dict:
+	return {"table": row["table"], "query": normalize_query(row["query"] or "")}
+
+
+def system_time(value: str) -> datetime:
+	"""An ISO 8601 time as the system time zone's wall clock, which the slow query report reads."""
+	moment = parse_iso_datetime(value)
+	if moment.tzinfo is None:
+		return moment
+	return moment.astimezone(pytz_timezone(get_system_timezone())).replace(tzinfo=None)
 
 
 # MARKETPLACE - Plausible
@@ -1720,24 +2015,22 @@ def plausible_analytics(name: str):
 				unique_visitors = [{"value": d["visitors"], "date": d["date"]} for d in res]
 				response.update({"pageviews": pageviews, "visitors": unique_visitors})
 
-	response.update(
-		{
-			"weekly_installs": frappe.db.sql(
-				f"""
-		SELECT DATE_FORMAT(sa.creation, '%Y-%m-%d') AS date, COUNT(*) AS value
-		FROM `tabSite Activity` as sa
-		WHERE sa.action = 'Install App'
-		AND sa.creation >= DATE_SUB(CURDATE(), INTERVAL 8 WEEK)
-		AND sa.reason = '{name}'
-		GROUP BY WEEK(sa.creation)
-		ORDER BY date
-		""",
-				as_dict=True,
-			),
-		}
-	)
-
+	response["weekly_installs"] = get_weekly_installs(name)
 	return response
+
+
+def get_weekly_installs(app: str) -> list[dict]:
+	activity = frappe.qb.DocType("Site Activity")
+	return (
+		frappe.qb.from_(activity)
+		.select(DateFormat(activity.creation, "%Y-%m-%d").as_("date"), Count("*").as_("value"))
+		.where(activity.action == "Install App")
+		.where(activity.creation >= frappe.utils.add_to_date(frappe.utils.today(), weeks=-8))
+		.where(activity.reason == app)
+		.groupby(Week(activity.creation))
+		.orderby("date")
+		.run(as_dict=True)
+	)
 
 
 def get_doctype_name(table_name: str) -> str:
@@ -1747,6 +2040,7 @@ def get_doctype_name(table_name: str) -> str:
 @frappe.whitelist()
 @protected("Site")
 def mariadb_add_suggested_index(name: str, table: str, column: str):
+	check_action("Site", name, SiteActions.DevTools)
 	record_exists = frappe.db.exists(
 		"Agent Job",
 		{

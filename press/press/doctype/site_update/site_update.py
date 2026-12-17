@@ -17,9 +17,10 @@ from frappe.utils import convert_utc_to_system_timezone
 from frappe.utils.caching import site_cache
 from frappe.utils.data import cint
 
+from press.access.staff_roles import safe_for_readers
 from press.agent import Agent
 from press.api.client import dashboard_whitelist
-from press.exceptions import SiteAlreadyArchived, SiteUnderMaintenance
+from press.exceptions import SiteAlreadyArchived, SiteBackupInProgress, SiteUnderMaintenance
 from press.press.doctype.logical_replication_backup.logical_replication_backup import (
 	get_logical_replication_backup_restoration_steps,
 )
@@ -40,9 +41,20 @@ if TYPE_CHECKING:
 
 # Site Usage stores sizes in MB
 LARGE_DATABASE_SIZE_MB = 100 * 1024
+# A disk-bound version upgrade ran over 21 min/GB, so above this size it can pass the 4-hour default.
+LONG_MIGRATE_DATABASE_SIZE_MB = 10 * 1024
+MAXIMUM_AGENT_JOB_TIMEOUT = 24 * 3600  # the agent ignores a longer timeout
 # Above this a recovery migrate risks the statement timeout, so the bump is worthwhile.
 # Well below LARGE_DATABASE_SIZE_MB above, which gates a different thing — read both.
 STATEMENT_TIME_BUMP_SIZE_MB = 2 * 1024
+
+# Where an update stops being harmless: after this the site is on the destination bench,
+# and the migration runs there. Everything before it, the backup included, leaves the site
+# untouched — if the backup fails, the job stops and never gets here.
+POINT_OF_NO_RETURN_STEP = "Move Site"
+
+# The scheduler falls back to this when the agent did not report a timezone yet.
+DEFAULT_SITE_TIMEZONE = "Asia/Kolkata"
 
 
 class SiteUpdate(Document):
@@ -156,9 +168,8 @@ class SiteUpdate(Document):
 		self.validate_apps()
 		self.validate_pending_updates()
 		self.validate_past_failed_updates()
-		self.set_physical_backup_mode_if_eligible()
-		self.set_logical_replication_backup_mode_if_eligible()
-		self.validate_backup_type_for_large_database()
+		self.set_backup_type()
+		self.validate_ongoing_backups()
 
 	def validate_destination_bench(self, differences):
 		if not self.destination_bench:
@@ -204,6 +215,19 @@ class SiteUpdate(Document):
 		if self.has_pending_updates():
 			frappe.throw("An update is already pending for this site", frappe.ValidationError)
 
+	def validate_ongoing_backups(self):
+		"""Ask the user before a migrate that would make the site's running backups fail."""
+		if not self.is_new() or self.scheduled_time or self.deploy_type != "Migrate":
+			return
+		if not self.triggered_by_user or self.flags.cancel_ongoing_backups:
+			return
+		if frappe.get_doc("Site", self.site).get_ongoing_backup_jobs():
+			frappe.throw(
+				"A backup of this site is in progress, and it will fail if the site updates now. "
+				"If you continue, all ongoing backups of this site will be cancelled.",
+				SiteBackupInProgress,
+			)
+
 	@property
 	def triggered_by_user(self):
 		return frappe.session.user != "Administrator"
@@ -215,6 +239,22 @@ class SiteUpdate(Document):
 	@property
 	def use_logical_replication_backup(self):
 		return self.backup_type == "Logical Replication" and not self.skipped_backups
+
+	def should_mark_site_fatal(self) -> bool:
+		"""An update that failed before it moved the site left nothing for an operator to resolve.
+
+		A step gets a start time only when the agent runs it. Stale job cleanup overwrites the
+		status of steps that never ran, so the start time is the only reliable signal. A missing
+		step gets the site blocked. A move that started but failed also gets the site blocked:
+		the agent doesn't say how far it got, so we assume the worst.
+		"""
+		move_site = frappe.db.get_value(
+			"Agent Job Step",
+			{"agent_job": self.update_job, "step_name": POINT_OF_NO_RETURN_STEP},
+			"start",
+			as_dict=True,
+		)
+		return not move_site or bool(move_site.start)
 
 	def validate_past_failed_updates(self):
 		if getattr(self, "ignore_past_failures", False):
@@ -260,19 +300,36 @@ class SiteUpdate(Document):
 		database_server = frappe.get_value("Server", self.server, "database_server")
 		return database_server and frappe.get_value("Database Server", database_server, "provider")
 
+	def set_backup_type(self):
+		"""Only a Migrate update on an AWS database server takes a backup worth a choice.
+
+		A Pull update just moves the site to the new bench, and the agent takes no backup
+		for it. Physical and Logical Replication backups need AWS EBS snapshots.
+		"""
+		if self.skipped_backups or self.deploy_type != "Migrate":
+			return
+
+		# A standby site skips its backup at start, so it needs no snapshot.
+		if frappe.db.get_value("Site", self.site, "is_standby"):
+			return
+
+		# No provider also means no database server, as with a configured RDS server.
+		if self.database_server_provider != "AWS EC2":
+			return
+
+		self.set_physical_backup_mode_if_eligible()
+		self.set_logical_replication_backup_mode_if_eligible()
+		self.validate_backup_type_for_large_database()
+
 	def validate_backup_type_for_large_database(self):
 		"""A logical backup of a huge database takes too long and often fails mid-update.
 
 		Physical and Logical Replication backups don't take a full dump, so they're fine.
 		"""
-		if self.skipped_backups or self.backup_type in ("Physical", "Logical Replication"):
+		if self.backup_type in ("Physical", "Logical Replication"):
 			return
 
 		if self.database_size <= LARGE_DATABASE_SIZE_MB:
-			return
-
-		# Physical backup needs AWS EBS snapshots. Elsewhere support can't help either.
-		if self.database_server_provider != "AWS EC2":
 			return
 
 		frappe.throw(
@@ -281,32 +338,18 @@ class SiteUpdate(Document):
 			frappe.ValidationError,
 		)
 
-	def set_physical_backup_mode_if_eligible(self):  # noqa: C901
-		if self.skipped_backups:
-			return
-
-		if self.deploy_type != "Migrate":
-			return
-
+	def set_physical_backup_mode_if_eligible(self):
 		# Check if physical backup is disabled globally from Press Settings
 		if frappe.utils.cint(frappe.get_value("Press Settings", None, "disable_physical_backup")):
 			return
 
 		database_server = frappe.get_value("Server", self.server, "database_server")
-		if not database_server:
-			# It might be the case of configured RDS server and no self hosted database server
-			return
 
 		# Check if physical backup is enabled on the database server
 		enable_physical_backup = frappe.get_value(
 			"Database Server", database_server, "enable_physical_backup"
 		)
 		if not enable_physical_backup:
-			return
-
-		# Sanity check - Provider should be AWS EC2
-		provider = frappe.get_value("Database Server", database_server, "provider")
-		if provider != "AWS EC2":
 			return
 
 		# In case of ebs encryption don't proceed with physical backup
@@ -334,22 +377,6 @@ class SiteUpdate(Document):
 			self.backup_type = "Physical"
 
 	def set_logical_replication_backup_mode_if_eligible(self):
-		if self.skipped_backups:
-			return
-
-		if self.deploy_type != "Migrate":
-			return
-
-		database_server = frappe.get_value("Server", self.server, "database_server")
-		if not database_server:
-			# It might be the case of configured RDS server and no self hosted database server
-			return
-
-		# Sanity check - Provider should be AWS EC2
-		provider = frappe.get_value("Database Server", database_server, "provider")
-		if provider != "AWS EC2":
-			return
-
 		if not frappe.get_value("Server", self.server, "enable_logical_replication_during_site_update"):
 			return
 
@@ -387,12 +414,26 @@ class SiteUpdate(Document):
 
 			return
 
+		self.skip_backups_for_standby_site()
+		self.cancel_ongoing_backups_when_asked(site)
 		if self.use_physical_backup:
 			self.deactivate_site()
 		elif self.use_logical_replication_backup:
 			self.create_logical_replication_backup_record()
 		else:
 			self.create_update_site_agent_request()
+
+	def skip_backups_for_standby_site(self):
+		"""Skip the backup of a site still in the standby pool once its move has started."""
+		# Checked at start, not insert, since a site can leave the pool in between.
+		if not self.skipped_backups and frappe.db.get_value("Site", self.site, "is_standby"):
+			self.skipped_backups = True
+			self.save()
+
+	def cancel_ongoing_backups_when_asked(self, site: Site):
+		"""Cancel the site's running backups when the user chose to update anyway."""
+		if self.flags.cancel_ongoing_backups:
+			site.cancel_ongoing_backups()
 
 	def fail_with_notification(self, reason: str):
 		frappe.db.set_value("Site Update", self.name, "status", "Cancelled")
@@ -477,8 +518,15 @@ class SiteUpdate(Document):
 			skip_backups=self.skipped_backups or self.backup_type in ["Physical", "Logical Replication"],
 			before_migrate_scripts=self.get_before_migrate_scripts(),
 			skip_search_index=self.is_destination_above_v12,
+			agent_job_timeout=self.get_migrate_timeout(site),
 		)
 		self.set_update_job_value(job)
+
+	def get_migrate_timeout(self, site: Site) -> int | None:
+		"""A large version upgrade gets the agent maximum. None keeps the agent's default."""
+		if self.group == self.destination_group or site.database_size <= LONG_MIGRATE_DATABASE_SIZE_MB:
+			return None
+		return MAXIMUM_AGENT_JOB_TIMEOUT
 
 	def set_update_job_value(self, job):
 		frappe.db.set_value("Site Update", self.name, "update_job", job.name)
@@ -683,20 +731,17 @@ class SiteUpdate(Document):
 
 			self.bump_max_statement_time_before_recovery(site)
 
-			# Disable maintenance mode for active sites
-			activate = site.status_before_update == "Active"
 			job = agent.update_site_recover_move(
 				site,
 				self.source_bench,
 				self.deploy_type,
-				activate,
+				site.serves_requests_before_update,
 				rollback_scripts=self.get_before_migrate_scripts(rollback=True),
 				restore_touched_tables=(not self.skipped_backups and self.backup_type == "Logical"),
 			)
 		else:
 			# Site is already on the source bench
-			if site.status_before_update == "Active":
-				# Disable maintenance mode for active sites
+			if site.serves_requests_before_update:
 				job = agent.update_site_recover(site)
 			else:
 				# Site is already on source bench and maintenance mode is on
@@ -713,6 +758,7 @@ class SiteUpdate(Document):
 				frappe.get_doc("Virtual Disk Snapshot", snapshot).delete_snapshot()
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def get_steps(self):  # noqa: C901
 		"""
 		{
@@ -896,22 +942,25 @@ def update_status(name: str, status: str):
 @site_cache(ttl=60)
 def benches_with_available_update(site=None, server=None):
 	site_bench = frappe.db.get_value("Site", site, "bench") if site else None
-	values = {}
-	if site:
-		values["site_bench"] = site_bench
-	if server:
-		values["server"] = server
-	source_benches_info = frappe.db.sql(
-		f"""
-		SELECT sb.name AS source_bench, sb.candidate AS source_candidate, sb.server AS server, dcd.destination AS destination_candidate
-		FROM `tabBench` sb, `tabDeploy Candidate Difference` dcd
-		WHERE sb.status IN ('Active', 'Broken') AND sb.candidate = dcd.source
-		{"AND sb.name = %(site_bench)s" if site else ""}
-		{"AND sb.server = %(server)s" if server else ""}
-		""",
-		values=values,
-		as_dict=True,
+	Bench = frappe.qb.DocType("Bench")
+	DeployCandidateDifference = frappe.qb.DocType("Deploy Candidate Difference")
+	query = (
+		frappe.qb.from_(Bench)
+		.join(DeployCandidateDifference)
+		.on(Bench.candidate == DeployCandidateDifference.source)
+		.select(
+			Bench.name.as_("source_bench"),
+			Bench.candidate.as_("source_candidate"),
+			Bench.server.as_("server"),
+			DeployCandidateDifference.destination.as_("destination_candidate"),
+		)
+		.where(Bench.status.isin(["Active", "Broken"]))
 	)
+	if site:
+		query = query.where(Bench.name == site_bench)
+	if server:
+		query = query.where(Bench.server == server)
+	source_benches_info = query.run(as_dict=True)
 
 	destination_candidates = list(set(d["destination_candidate"] for d in source_benches_info))
 
@@ -963,9 +1012,24 @@ def schedule_updates():
 
 
 def schedule_updates_server(server):
-	# Prevent flooding the queue
 	queue_size = frappe.db.get_single_value("Press Settings", "auto_update_queue_size")
-	pending_update_count = frappe.db.count(
+	if count_pending_updates(server) > queue_size:
+		return
+
+	sites = sites_with_available_update(server)
+	# One budget per server, as large as before: queue_size + 1 new updates a run.
+	# Standby sites spend it first, customer sites get what is left.
+	limit = queue_size + 1
+	standby_sites = [site for site in sites if site.is_standby]
+	limit -= schedule_site_updates(standby_sites, limit, one_per_bench=False)
+
+	customer_sites = [site for site in sites if not site.is_standby and is_site_in_deploy_hours(site)]
+	schedule_site_updates(customer_sites, limit, one_per_bench=True)
+
+
+def count_pending_updates(server: str) -> int:
+	"""Count the updates on a server that are still waiting or running."""
+	return frappe.db.count(
 		"Site Update",
 		{
 			"status": ("in", ("Pending", "Running")),
@@ -973,12 +1037,10 @@ def schedule_updates_server(server):
 			"creation": (">", frappe.utils.add_to_date(None, hours=-4)),
 		},
 	)
-	if pending_update_count > queue_size:
-		return
 
-	sites = sites_with_available_update(server)
-	sites = list(filter(is_site_in_deploy_hours, sites))
 
+def schedule_site_updates(sites: list, limit: int, one_per_bench: bool) -> int:
+	"""Schedule updates for up to `limit` of the sites and return how many were scheduled."""
 	# If a site can't be updated for some reason, then we shouldn't get stuck
 	# Shuffle sites list, to achieve this
 	random.shuffle(sites)
@@ -986,9 +1048,9 @@ def schedule_updates_server(server):
 	benches = {}
 	update_triggered_count = 0
 	for site in sites:
-		if site.bench in benches:
+		if one_per_bench and site.bench in benches:
 			continue
-		if update_triggered_count > queue_size:
+		if update_triggered_count >= limit:
 			break
 		if not should_try_update(site) or frappe.db.exists(
 			"Site Update",
@@ -1010,6 +1072,8 @@ def schedule_updates_server(server):
 		except Exception:
 			log_error("Site Update Exception", site=site)
 			frappe.db.rollback()
+
+	return update_triggered_count
 
 
 def should_try_update(site: Site):
@@ -1063,7 +1127,7 @@ def is_site_in_deploy_hours(site: Site):
 	if site.is_standby:
 		return True
 	server_time = datetime.now()
-	timezone = site.timezone or "Asia/Kolkata"
+	timezone = site.timezone or DEFAULT_SITE_TIMEZONE
 	site_timezone = pytz.timezone(timezone)
 	site_time = server_time.astimezone(site_timezone)
 	deploy_hours = frappe.get_hooks("deploy_hours")
@@ -1071,6 +1135,21 @@ def is_site_in_deploy_hours(site: Site):
 	if site_time.hour in deploy_hours:
 		return True
 	return False
+
+
+def get_deploy_hour_windows() -> list[list[int]]:
+	"""Group the `deploy_hours` hook into `[start_hour, end_hour]` windows.
+
+	The hours are hours of the day in the timezone of the site. An end hour of
+	24 is midnight. The dashboard shows these windows to the user.
+	"""
+	windows: list[list[int]] = []
+	for hour in sorted(set(frappe.get_hooks("deploy_hours"))):
+		if windows and windows[-1][1] == hour:
+			windows[-1][1] = hour + 1
+		else:
+			windows.append([hour, hour + 1])
+	return windows
 
 
 def process_physical_backup_restoration_status_update(name: str):
@@ -1233,47 +1312,6 @@ def process_update_site_job_update(job: AgentJob):
 			handle_failure(job, site_update)
 
 
-# Database errors a retry can recover from — the server dropping the connection, not a
-# genuine data/migration problem.
-TRANSIENT_DB_ERRORS = ["MySQL server has gone away", "Lost connection to MySQL server"]
-
-
-def failed_due_to_transient_db_error(job: "AgentJob") -> bool:
-	for error in TRANSIENT_DB_ERRORS:
-		if error in (job.output or "") or error in (job.traceback or ""):
-			return True
-		if frappe.db.exists("Agent Job Step", {"agent_job": job.name, "output": ("like", f"%{error}%")}):
-			return True
-	return False
-
-
-def restore_tables_after_failed_recovery(failed_job: "AgentJob", site_update_name: str) -> bool:
-	# Only a transient DB hiccup (e.g. the server dropping the connection mid-restore) is
-	# safely retryable; other failures need manual attention, so leave the site Fatal.
-	if not failed_due_to_transient_db_error(failed_job):
-		return False
-	site_update = frappe.get_doc("Site Update", site_update_name)
-	site = frappe.get_doc("Site", site_update.site)
-	# The restore only has one shot, so don't spend it on a database that is still down.
-	# ponytail: no wait-and-retry — if this proves too eager, poll before giving up.
-	database_server = frappe.get_doc("Database Server", site.database_server_name)
-	if not database_server.is_mariadb_up():
-		site_update.add_comment(
-			text="MariaDB was down after the failed recovery; skipped the automatic table restore."
-		)
-		return False
-	# The failed recovery already moved the site back, so re-running it would fail at the
-	# non-idempotent "Move Site"; just re-issue the leftover table restore (linked below).
-	restore_job = site.restore_tables()
-	site_update.add_comment(
-		text=(
-			f"Recover job <a href='/app/agent-job/{failed_job.name}'>{failed_job.name}</a> failed; "
-			f"triggered <a href='/app/agent-job/{restore_job}'>Restore Site Tables</a> to recover the site."
-		)
-	)
-	return True
-
-
 def process_update_site_recover_job_update(job: AgentJob):
 	updated_status = {
 		"Pending": "Recovering",
@@ -1302,17 +1340,9 @@ def process_update_site_recover_job_update(job: AgentJob):
 			site_update.restore_max_statement_time()
 		elif updated_status == "Fatal":
 			frappe.db.set_value("Site", job.site, "status", "Broken")
-			frappe.db.set_value("Site", job.site, "fatal_site_update", site_update.name)
-			# Site is back on the source bench but its table restore failed; re-issue just that
-			# (it stays Fatal, cause resolved on success).
-			fallback_triggered = (
-				job.job_type == "Recover Failed Site Migrate"
-				and move_site_step_status == "Success"
-				and restore_tables_after_failed_recovery(job, site_update.name)
-			)
-			# The fallback restore needs the bumped timeout, so leave the revert to its callback.
-			if not fallback_triggered:
-				site_update.restore_max_statement_time()
+			if site_update.should_mark_site_fatal():
+				frappe.db.set_value("Site", job.site, "fatal_site_update", site_update.name)
+			site_update.restore_max_statement_time()
 
 
 def mark_stuck_updates_as_fatal():
@@ -1354,6 +1384,7 @@ def run_scheduled_updates():
 def on_doctype_update():
 	frappe.db.add_index("Site Update", ["site", "source_candidate", "destination_candidate"])
 	frappe.db.add_index("Site Update", ["server", "status"])
+	frappe.db.add_index("Site Update", ["destination_candidate", "status"])
 
 
 def process_callback_from_logical_replication_backup(backup: "LogicalReplicationBackup"):  # noqa: C901

@@ -16,6 +16,7 @@ from press.api.site import (
 	protected,
 )
 from press.press.doctype.app.app import new_app as new_app_doc
+from press.press.doctype.github_installation.github_installation import validate_team_can_use_repository
 from press.press.doctype.marketplace_app.marketplace_app import (
 	MarketplaceApp,
 	get_plans_for_app,
@@ -46,6 +47,7 @@ def get(app: str) -> dict:
 def get_install_app_options(marketplace_app: str) -> dict:
 	"""Get options for installing a marketplace app"""
 
+	from press.press.doctype.site_plan.site_plan import get_cheapest_private_bench_plan
 	from press.utils import get_nearest_cluster
 
 	restricted_site_plan_release_group = frappe.get_all(
@@ -54,14 +56,11 @@ def get_install_app_options(marketplace_app: str) -> dict:
 		ignore_permissions=True,
 	)
 	restricted_site_plans = [x.parent for x in restricted_site_plan_release_group]
-	private_site_plan = frappe.db.get_value(
-		"Site Plan",
-		{"private_benches": 1, "document_type": "Site", "price_inr": ["!=", 0]},
-		order_by="price_inr asc",
-	)
+	private_site_plan = get_cheapest_private_bench_plan()
 	public_site_plan = frappe.db.get_value(
 		"Site Plan",
 		{
+			"enabled": 1,
 			"private_benches": 0,
 			"document_type": "Site",
 			"price_inr": ["!=", 0],
@@ -484,12 +483,16 @@ def convert_to_webp(file_content: bytes) -> bytes:
 
 	from PIL import Image
 
-	image_bytes = BytesIO()
 	image = Image.open(BytesIO(file_content))
-	image = image.convert("RGB")
+	# RGB conversion drops alpha and keeps leftover RGB in transparent pixels.
+	# Composite onto white first so logos with straight alpha stay intact.
+	if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+		rgba = image.convert("RGBA")
+		background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+		image = Image.alpha_composite(background, rgba)
 
-	image.save(image_bytes, "webp")
-
+	image_bytes = BytesIO()
+	image.convert("RGB").save(image_bytes, "webp")
 	return image_bytes.getvalue()
 
 
@@ -626,7 +629,7 @@ def get_app_source(name: str) -> AppSource:
 
 
 @frappe.whitelist()
-def latest_approved_release(source: None | str) -> AppRelease:
+def latest_approved_release(source: str | None) -> AppRelease | None:
 	"""Return the latest app release with `approved` status"""
 	return get_last_doc("App Release", {"source": source, "status": "Approved"})
 
@@ -749,6 +752,7 @@ def is_on_marketplace(app: str) -> bool:
 def new_app(app: dict):
 	name = app["name"]
 	team = get_current_team()
+	validate_team_can_use_repository(team, app["github_installation_id"], app["repository_url"])
 
 	if frappe.db.exists("App", name):
 		app_doc = frappe.get_doc("App", name)
@@ -913,15 +917,24 @@ def get_apps_with_plans(apps: list[str], release_group: str):
 
 @frappe.whitelist()
 def change_app_plan(subscription: str, new_plan: str):
-	is_free = frappe.db.get_value("Marketplace App Plan", new_plan, "price_usd") <= 0
-	if not is_free:
-		team = get_current_team(get_doc=True)
-		if not team.can_install_paid_apps():
-			frappe.throw(
-				"You cannot upgrade to paid plan on Free Credits. Please buy credits before trying to upgrade plan."
-			)
-
+	team = get_current_team(get_doc=True)
 	subscription_doc = frappe.get_doc("Subscription", subscription)
+	if subscription_doc.team != team.name and frappe.session.data.user_type != "System User":
+		frappe.throw("Not Permitted", frappe.PermissionError)
+
+	plan = frappe.db.get_value("Marketplace App Plan", new_plan, ["app", "price_usd"], as_dict=True)
+	if (
+		not plan
+		or subscription_doc.document_type != "Marketplace App"
+		or plan.app != subscription_doc.document_name
+	):
+		frappe.throw("Invalid plan for this subscription")
+
+	if plan.price_usd > 0 and not team.can_install_paid_apps():
+		frappe.throw(
+			"You cannot upgrade to paid plan on Free Credits. Please buy credits before trying to upgrade plan."
+		)
+
 	subscription_doc.enabled = 1
 	subscription_doc.plan = new_plan
 	subscription_doc.save(ignore_permissions=True)
@@ -1185,7 +1198,7 @@ def subscriptions():
 @protected("App Source")
 @frappe.whitelist()
 def branches(name: str):
-	from press.api.github import branches as git_branches
+	from press.api.github import get_branches as git_branches
 
 	app_source = frappe.db.get_value(
 		"App Source",
@@ -1213,7 +1226,7 @@ def options_for_version(name: str):
 	frappe_version = frappe.get_all("Frappe Version", {"public": True}, pluck="name")
 	added_versions = frappe.get_all("Marketplace App Version", {"parent": name}, pluck="version")
 	app = frappe.db.get_value("Marketplace App", name, "app")
-	sources = frappe.get_all("App Source", {"app": app, "team": get_current_team()})
+	sources = frappe.get_all("App Source", {"app": app, "team": get_current_team()}, pluck="name")
 
 	branches_list = []
 	for source in sources:

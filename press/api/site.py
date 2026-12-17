@@ -13,6 +13,7 @@ from botocore.exceptions import ClientError
 from frappe.core.utils import find
 from frappe.desk.doctype.tag.tag import add_tag
 from frappe.query_builder import Case
+from frappe.query_builder.functions import Count
 from frappe.query_builder.terms import ValueWrapper
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint, flt, sbool, time_diff_in_hours
@@ -21,15 +22,22 @@ from frappe.utils.password import get_decrypted_password
 from frappe.utils.typing_validations import validate_argument_types
 from frappe.utils.user import is_system_user
 
+from press.access.actions import SiteActions
+from press.access.decorators import check_action
 from press.access.support_access import has_support_access
 from press.guards import role_guard
+from press.mcp.whitelist import mcp_whitelist
 from press.press.doctype.agent_job.agent_job import job_detail
 from press.press.doctype.app.app import get_app_from_policies
 from press.press.doctype.marketplace_app.marketplace_app import (
 	get_plans_for_app,
 	get_total_installs_by_app,
 )
-from press.press.doctype.remote_file.remote_file import get_remote_key
+from press.press.doctype.remote_file.remote_file import (
+	BACKUP_FILE_KEYS,
+	get_remote_key,
+	validate_files_belong_to_team,
+)
 from press.press.doctype.root_domain.root_domain import get_matching_domain
 from press.press.doctype.server.server import is_dedicated_server
 from press.press.doctype.site.site import (
@@ -42,14 +50,18 @@ from press.press.doctype.site.site_plan_utils import (
 	get_next_allowed_dedicated_product_warranty_change_date,
 	is_product_warranty_enabled_for_plan_,
 )
+from press.press.doctype.site_config.site_config import parse_json_config_value
 from press.press.doctype.site_plan.plan import Plan
 from press.press.doctype.site_update.site_update import benches_with_available_update
+from press.press.doctype.team_change.team_change import confirm_transfer
 from press.utils import (
+	_system_user,
 	get_client_blacklisted_keys,
 	get_current_team,
 	get_frappe_backups,
 	get_last_doc,
 	log_error,
+	ssrf,
 	unique,
 )
 from press.utils.dns import check_dns_cname_a
@@ -85,24 +97,33 @@ def protected(doctypes):
 			"User", frappe.session.user, "user_type"
 		)
 
-		# System users have access to all endpoints.
-		if user_type == "System User":
+		# System users have access to all endpoints, except in a team's context.
+		if user_type == "System User" and not frappe.flags.in_team_context:
 			return wrapped(*args, **kwargs)
 
 		# Get the name of the document being accessed.
 		if not (docname := get_protected_doctype_name(args, kwargs, doctypes)):
 			frappe.throw("Name not found, API access not permitted", frappe.PermissionError)  # nosemgrep
 
-		current_team = get_current_team()
+		# A list would match any of its names in the team check below
+		if not isinstance(docname, (str, int)):
+			frappe.throw("Invalid name, API access not permitted", frappe.PermissionError)  # nosemgrep
+
+		current_team = frappe.local.team().name
 		for doctype in doctypes:
-			document_team = frappe.db.get_value(doctype, docname, "team")
-			if document_team == current_team or has_support_access(doctype, docname):
+			if has_protected_access(doctype, docname, current_team):
 				return wrapped(*args, **kwargs)
 
 		frappe.throw("Not Permitted", frappe.PermissionError)  # nosemgrep
 		return None
 
 	return wrapper
+
+
+def has_protected_access(doctype: str, docname: str, team: str) -> bool:
+	if frappe.db.get_value(doctype, docname, "team") == team:
+		return role_guard.permits(doctype, docname)
+	return has_support_access(doctype, docname)
 
 
 def get_protected_doctype_name(args: list, kwargs: dict, doctypes: list[str]):
@@ -134,10 +155,18 @@ def get_name_from_filters(filters: dict):
 		return None
 
 	value = values[0]
-	if isinstance(value, (int, str)):
+	if isinstance(value, int | str):
 		return value
 
 	return None
+
+
+def validate_files_for_new_site(files: dict, team: str):
+	"""Site Replication creates the site from desk, under the operator's own team."""
+	if _system_user():
+		return
+
+	validate_files_belong_to_team(files, team)
 
 
 def _new(site, server: str | None = None, ignore_plan_validation: bool = False):
@@ -148,6 +177,7 @@ def _new(site, server: str | None = None, ignore_plan_validation: bool = False):
 		)
 
 	files = site.get("files", {})
+	validate_files_for_new_site(files, team.name)
 
 	apps = [{"app": app} for app in site["apps"]]
 
@@ -249,16 +279,36 @@ def _new(site, server: str | None = None, ignore_plan_validation: bool = False):
 	}
 
 
+def get_localisation_apps_for_country(country, apps):
+	"""Return the localisation marketplace apps for the country.
+
+	Multiple marketplace apps can define a localisation app for the same
+	country, so return every one whose parent marketplace app is among the
+	apps being installed instead of an arbitrary single match.
+	"""
+	app_names = [app["app"] for app in apps]
+	MarketplaceLocalisationApp = frappe.qb.DocType("Marketplace Localisation App")
+	MarketplaceApp = frappe.qb.DocType("Marketplace App")
+	return (
+		frappe.qb.from_(MarketplaceLocalisationApp)
+		.join(MarketplaceApp)
+		.on(MarketplaceLocalisationApp.parent == MarketplaceApp.name)
+		.select(MarketplaceLocalisationApp.marketplace_app)
+		.where(MarketplaceLocalisationApp.country == country)
+		.where(MarketplaceApp.app.isin(app_names or [""]))
+		.run(pluck="marketplace_app")
+	)
+
+
 def get_group_for_new_site_and_set_localisation_app(site, apps):
 	if not (localisation_country := site.get("localisation_country")):
 		return site.get("group")
 
-	# if localisation country is selected, move site to a public bench with the same localisation app
-	localisation_app = frappe.db.get_value(
-		"Marketplace Localisation App",
-		{"country": localisation_country},
-		"marketplace_app",
-	)
+	# if localisation country is selected, move site to a public bench with the same localisation apps
+	localisation_apps = get_localisation_apps_for_country(localisation_country, apps)
+	if not localisation_apps:
+		# none of the selected apps require a localisation app for this country
+		return site.get("group")
 	restricted_release_group_names = frappe.db.get_all(
 		"Site Plan Release Group",
 		pluck="release_group",
@@ -271,31 +321,34 @@ def get_group_for_new_site_and_set_localisation_app(site, apps):
 		.select(ReleaseGroup.name)
 		.join(ReleaseGroupApp)
 		.on(ReleaseGroup.name == ReleaseGroupApp.parent)
-		.where(ReleaseGroupApp.app == localisation_app)
+		.where(ReleaseGroupApp.app.isin(localisation_apps or [""]))
 		.where(ReleaseGroup.public == 1)
 		.where(ReleaseGroup.enabled == 1)
 		.where(ReleaseGroup.name.notin(restricted_release_group_names or [""]))
 		.where(ReleaseGroup.version == site.get("version"))
+		.groupby(ReleaseGroup.name)
+		.having(Count(ReleaseGroupApp.app).distinct() == len(localisation_apps))
 		.run(pluck="name")
 	)
 	if not groups:
 		frappe.throw(
-			f"Localisation app for {frappe.bold(localisation_country)} is not available for version {99}"
+			f"Localisation app for {frappe.bold(localisation_country)} is not available for version {site.get('version')}"
 		)  # nosemgrep
 
-	apps.append({"app": localisation_app})
+	apps.extend({"app": app} for app in localisation_apps)
 	return groups[0]
 
 
-def _check_warranty_restrictions(
-	site: str,
-	server: str,
-	new_plan: str,
+def _validate_warranty_change(
 	is_new: bool,
 	is_system_user: bool,
 	is_current_dedicated_server_plan: bool,
 	is_current_plan_supported: bool,
+	new_plan: str,
+	site: str,
+	server: str,
 ) -> None:
+	"""Throw if a warranty-affecting plan change is not allowed at this time."""
 	if is_new or is_system_user or not is_current_dedicated_server_plan:
 		return
 	is_new_plan_supported = is_product_warranty_enabled_for_plan_(new_plan)
@@ -321,13 +374,11 @@ def _check_warranty_restrictions(
 		frappe.throw(f"Cannot change product warranty for this site before {pretty_date}")  # nosemgrep
 
 
-def _is_plan_allowed_on_server(server: str, new_site_plan: dict) -> bool:
-	if new_site_plan.get("price_usd", 0) > 0:
-		return True
-	if not (
-		new_site_plan.get("dedicated_server_plan", 0)
-		and frappe.db.get_value("Server", server, "team") == get_current_team()
-	):
+def _is_free_dedicated_plan_allowed(server: str, new_site_plan: dict) -> bool:
+	"""Return True when a zero-price dedicated plan is permitted for *server*."""
+	if not new_site_plan.get("dedicated_server_plan", 0):
+		return False
+	if frappe.db.get_value("Server", server, "team") != get_current_team():
 		return False
 	if not new_site_plan.get("restrict_based_on_dedicated_server_plan", 0):
 		return True
@@ -353,16 +404,19 @@ def validate_plan(server: str, site: str, new_plan: str, is_new: bool = False) -
 	if not frappe.db.exists("Site Plan", new_plan):
 		frappe.throw(f"Plan {new_plan} does not exist", frappe.DoesNotExistError)  # nosemgrep
 
-	plan_name = frappe.get_value("Site", site, "plan")
-	if not plan_name:
-		is_current_plan_supported = False
-		is_current_dedicated_server_plan = False
+	if is_new:
+		is_current_plan_supported, is_current_dedicated_server_plan = False, False
 	else:
-		is_current_plan_supported, is_current_dedicated_server_plan = frappe.db.get_value(
-			"Site Plan",
-			plan_name,
-			["support_included", "dedicated_server_plan"],
-		) or (False, False)
+		plan_name = frappe.get_value("Site", site, "plan")
+		if not plan_name:
+			is_current_plan_supported = False
+			is_current_dedicated_server_plan = False
+		else:
+			is_current_plan_supported, is_current_dedicated_server_plan = frappe.db.get_value(
+				"Site Plan",
+				plan_name,
+				["support_included", "dedicated_server_plan"],
+			) or (False, False)
 
 	new_site_plan = frappe.db.get_value(
 		"Site Plan",
@@ -378,17 +432,23 @@ def validate_plan(server: str, site: str, new_plan: str, is_new: bool = False) -
 
 	is_system_user = frappe.session.data.user_type == "System User"
 
-	_check_warranty_restrictions(
-		site,
-		server,
-		new_plan,
+	_validate_warranty_change(
 		is_new,
 		is_system_user,
 		is_current_dedicated_server_plan,
 		is_current_plan_supported,
+		new_plan,
+		site,
+		server,
 	)
 
-	if _is_plan_allowed_on_server(server, new_site_plan) or is_system_user:
+	if new_site_plan.get("price_usd", 0) > 0:
+		return
+
+	if _is_free_dedicated_plan_allowed(server, new_site_plan):
+		return
+
+	if frappe.session.data.user_type == "System User":
 		return
 
 	frappe.throw("You are not allowed to use this plan")  # nosemgrep
@@ -777,7 +837,7 @@ def backups(name):
 @frappe.whitelist()
 @protected("Site")
 def get_backup_link(name, backup, file):
-	if file not in ["database", "public", "private", "config"]:
+	if file not in BACKUP_FILE_KEYS:
 		frappe.throw("Invalid file type")  # nosemgrep
 
 	try:
@@ -786,7 +846,7 @@ def get_backup_link(name, backup, file):
 			{"name": backup, "site": name},
 			f"remote_{file}_file",
 		)
-		return frappe.get_doc("Remote File", remote_file).download_link
+		return frappe.get_doc("Remote File", remote_file).get_download_link()
 	except ClientError:
 		log_error(title="Offsite Backup Response Exception")
 
@@ -805,33 +865,6 @@ def domains(name):
 		primary.primary = True
 	domains.sort(key=lambda domain: not domain.primary)
 	return domains
-
-
-@frappe.whitelist()
-def activities(filters=None, order_by=None, limit_start=None, limit_page_length=None):
-	# get all site activity except Backup by Administrator
-	SiteActivity = frappe.qb.DocType("Site Activity")
-	activities = (
-		frappe.qb.from_(SiteActivity)
-		.select(
-			SiteActivity.action,
-			SiteActivity.reason,
-			SiteActivity.creation,
-			SiteActivity.owner,
-		)
-		.where(SiteActivity.site == filters["site"])
-		.where((SiteActivity.action != "Backup") | (SiteActivity.owner != "Administrator"))
-		.orderby(SiteActivity.creation, order=frappe.qb.desc)
-		.offset(limit_start)
-		.limit(limit_page_length)
-		.run(as_dict=True)
-	)
-
-	for activity in activities:
-		if activity.action == "Create":
-			activity.action = "Site Created"
-
-	return activities
 
 
 @frappe.whitelist()
@@ -983,6 +1016,11 @@ def _get_team_dedicated_server_info(for_server: str | None = None):
 			"public",
 		],
 	)
+	servers = [server for server in servers if role_guard.permits("Server", server.name)]
+	only_on_servers = role_guard.creation.only_on_servers()
+	if only_on_servers:
+		permitted = role_guard.creation.creation_servers()
+		servers = [server for server in servers if server.name in permitted]
 
 	for server in servers:
 		# Combined app server + database server cost, matching the gate in
@@ -1002,12 +1040,12 @@ def _get_team_dedicated_server_info(for_server: str | None = None):
 
 	if len(servers) == 1:
 		return {
-			"case": "dedicated_only_single" if for_server else "user_choice_single",
+			"case": "dedicated_only_single" if for_server or only_on_servers else "user_choice_single",
 			"dedicated_servers": servers,
 		}
 
 	return {
-		"case": "user_choice_multiple",
+		"case": "dedicated_only_multiple" if only_on_servers else "user_choice_multiple",
 		"dedicated_servers": servers,
 	}
 
@@ -1281,6 +1319,8 @@ def set_bench_and_clusters(version, for_bench):
 			allowed_cluster_names = list(set(public_servers_clusters))
 
 		filters = {"name": ("in", allowed_cluster_names)}
+		if not for_bench:
+			filters["public"] = 1
 
 		version.group.clusters = frappe.db.get_all(
 			"Cluster",
@@ -1334,7 +1374,7 @@ def get_additional_clusters_for_private_benches(existing_clusters, cloud_provide
 
 		cluster_info = frappe.db.get_value(
 			"Cluster",
-			cluster_name,
+			{"name": cluster_name, "public": 1},
 			["name", "title", "image", "beta", "cloud_provider"],
 			as_dict=True,
 		)
@@ -2062,9 +2102,18 @@ def is_prepaid_marketplace_app(app):
 	)
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Site")
 def current_plan(name):
+	"""Site: its plan, and how much of the plan's limits it uses: database size, file storage and CPU time today.
+
+	Sizes are in MiB, as the plan's limits. usage_in_percent gives each as a share of its limit. Use it for
+	questions about storage, a full database, or a site near its plan's limits.
+
+	Args:
+		name: The site's name, such as "example.frappe.cloud".
+	"""
 	from press.api.analytics import get_current_cpu_usage
 
 	site = frappe.get_doc("Site", name)
@@ -2094,7 +2143,10 @@ def current_plan(name):
 	hours_left_today = flt(time_diff_in_hours(today_end, now), 2)
 
 	return {
-		"current_plan": plan,
+		# The fields the dashboard shows; the rest, such as the groups a plan is kept for, stay out
+		"current_plan": {field: plan.get(field) for field in ("name", *plan.dashboard_fields)}
+		if plan
+		else None,
 		"total_cpu_usage_hours": total_cpu_usage_hours,
 		"hours_until_reset": hours_left_today,
 		"max_database_usage": plan.max_database_usage if plan else None,
@@ -2195,6 +2247,7 @@ def restore(name, files, skip_failing_patches=False):
 			"At least one file must be provided for restoration. Please provide either of database, public or private file to begin restoration of the site {name}."
 		)
 
+	validate_files_belong_to_team(files, frappe.db.get_value("Site", name, "team"))
 	frappe.db.set_value(
 		"Site",
 		name,
@@ -2341,13 +2394,15 @@ def uninstall_app(name, app):
 
 @frappe.whitelist()
 @protected("Site")
-def logs(name):
+def logs(name: str):
+	check_action("Site", name, SiteActions.DevTools)
 	return frappe.get_doc("Site", name).server_logs
 
 
 @frappe.whitelist()
 @protected("Site")
-def log(name, log):
+def log(name: str, log: str):
+	check_action("Site", name, SiteActions.DevTools)
 	return frappe.get_doc("Site", name).get_server_log(log)
 
 
@@ -2383,7 +2438,7 @@ def update_config(name, config):
 		elif c.type == "Boolean":
 			c.value = bool(sbool(c.value))
 		elif c.type == "JSON":
-			c.value = frappe.parse_json(c.value)
+			c.value = parse_json_config_value(c.key, c.value)
 		elif c.type == "Password" and c.value == "*******":
 			c.value = frappe.get_value("Site Config", {"key": c.key, "parent": name}, "value")
 		sanitized_config.append(c)
@@ -2507,8 +2562,9 @@ def uploaded_backup_info(file=None, path=None, type=None, size=None, url=None):
 def get_backup_links(url, email, password):
 	try:
 		files = get_frappe_backups(url, email, password)
-	except requests.RequestException as e:
-		frappe.throw(f"Could not fetch backups from {url}. Error: {e}")  # nosemgrep
+	except (requests.RequestException, ssrf.SSRFError):
+		log_error("Backups Retrieval Error - Magic Migration", url=url)
+		frappe.throw("Could not fetch backups from the site. Please check the site URL and try again.")
 	remote_files = []
 	for file_type, file_url in files.items():
 		file_name = file_url.split("backups/")[1].split("?sid=")[0]
@@ -2569,54 +2625,7 @@ def send_change_team_request(name, team_mail_id, reason):
 
 @frappe.whitelist(allow_guest=True)
 def confirm_site_transfer(key: str):
-	from frappe import _
-
-	if frappe.session.user == "Guest":
-		return frappe.respond_as_web_page(
-			_("Not Permitted"),
-			_("You need to be logged in to confirm the site transfer."),
-			http_status_code=403,
-			indicator_color="red",
-			primary_action="/dashboard/login",
-			primary_label=_("Login"),
-		)
-
-	if not isinstance(key, str):
-		return frappe.respond_as_web_page(
-			_("Not Permitted"),
-			_("The link you are using is invalid."),
-			http_status_code=403,
-			indicator_color="red",
-		)
-
-	if team_change := frappe.db.get_value("Team Change", {"key": key}):
-		team_change = frappe.get_doc("Team Change", team_change)
-		to_team = team_change.to_team
-		if not frappe.db.get_value(
-			"Team Member",
-			{"user": frappe.session.user, "parent": to_team, "parenttype": "Team"},
-		):
-			return frappe.respond_as_web_page(
-				_("Not Permitted"),
-				_("You are not a member of the team to which the site is being transferred."),
-				http_status_code=403,
-				indicator_color="red",
-			)
-
-		team_change.transfer_completed = True
-		team_change.save()
-		frappe.db.commit()
-
-		frappe.response.type = "redirect"
-		frappe.response.location = f"/dashboard/sites/{team_change.document_name}"
-		return None
-
-	return frappe.respond_as_web_page(
-		_("Not Permitted"),
-		_("The link you are using is invalid or expired."),
-		http_status_code=403,
-		indicator_color="red",
-	)
+	return confirm_transfer(key, "Site")
 
 
 @frappe.whitelist()
@@ -2950,6 +2959,7 @@ def create_private_bench_for_site_upgrade(
 		"Release Group App",
 		filters={"parent": site_group},
 		fields=["app", "source"],
+		order_by="idx",  # the new group builds apps in this order
 	)
 	current_site_apps = frappe.db.get_all(
 		"Site App",

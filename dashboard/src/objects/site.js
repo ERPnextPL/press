@@ -11,15 +11,75 @@ import router from '../router'
 import { getRunningJobs } from '../utils/agentJob'
 import { confirmDialog, icon, renderDialog } from '../utils/components'
 import { isMobile } from '../utils/device'
-import { date } from '../utils/format'
+import { date, escapeHtml } from '../utils/format'
+import {
+	planChangeCell,
+	planPrice,
+	sitePlanCompute,
+	sitePlanStorage,
+} from '../utils/planChange'
 import { getDocResource } from '../utils/resource'
+import { openInNewTab } from '../utils/site'
 import { getToastErrorMessage } from '../utils/toast'
-import { getUpsellBanner } from './common'
+import { getFrappeUpdateBanner, getUpsellBanner } from './common'
 import { getAppsTab } from './common/apps'
 import { getBackupsTab } from './site/backups'
 
 // prefilled so only the ticket id has to be typed; on its own it is not a reason
 const LOGIN_REASON_PREFIX = 'Investigating '
+
+// A scheduled action runs as Administrator, which means nothing to a customer.
+// Site.get_archival_details does the same for the banner.
+function getActorName(owner) {
+	return owner === 'Administrator' ? 'Frappe Cloud' : owner
+}
+
+// The banner names who and when; the Activity tab carries the reason and the rest.
+function getArchivalMessage(site) {
+	const details = site.archival_details
+	if (!details) return 'This site is archived. It cannot be used again.'
+
+	return `Archived by ${escapeHtml(details.archived_by)} on ${date(
+		details.archived_on,
+		'LLL',
+	)}`
+}
+
+function jobLink(site, job, text) {
+	if (!job) return text
+	return `<a href="/dashboard/sites/${site.doc.name}/insights/jobs/${job}" class="underline" target="_blank">${text}</a>`
+}
+
+function canRestoreTables(site) {
+	// Only a logical backup of a migrate update makes the dump that the restore reads
+	return (
+		site.doc?.fatal_site_update &&
+		site.doc?.status === 'Broken' &&
+		site.doc?.fatal_update?.deploy_type === 'Migrate' &&
+		site.doc?.fatal_update?.backup_type === 'Logical'
+	)
+}
+
+function confirmRestoreTables(site) {
+	confirmDialog({
+		title: 'Restore Tables',
+		message: `The ${jobLink(site, site.doc?.fatal_update?.update_job, 'last update')} failed and the ${jobLink(site, site.doc?.fatal_update?.recover_job, 'automatic recovery')} could not restore the tables.<br><br>Re-attempt the recovery manually?<br><br>The site database goes back to <b>${date(site.doc?.fatal_update?.update_start, 'lll')}</b>, when the last update started. <b>Any data written to the site after that time is lost.</b> You cannot undo this.`,
+		primaryAction: {
+			label: 'Restore Tables',
+		},
+		onSuccess({ hide }) {
+			if (site.restoreTables.loading) return
+			toast.promise(site.restoreTables.submit(), {
+				loading: 'Starting table restore...',
+				success: () => {
+					hide()
+					return 'Table restore started'
+				},
+				error: (e) => getToastErrorMessage(e),
+			})
+		},
+	})
+}
 
 export default {
 	doctype: 'Site',
@@ -41,6 +101,7 @@ export default {
 		loginAsTeam: 'login_as_team',
 		isSetupWizardComplete: 'is_setup_wizard_complete',
 		reinstall: 'reinstall',
+		restoreTables: 'restore_tables',
 		removeDomain: 'remove_domain',
 		redirectToPrimary: 'set_redirect',
 		removeRedirect: 'unset_redirect',
@@ -52,13 +113,17 @@ export default {
 		scheduleUpdate: 'schedule_update',
 		editScheduledUpdate: 'edit_scheduled_update',
 		cancelUpdate: 'cancel_scheduled_update',
+		getAutoUpdateWindow: 'get_auto_update_window',
 		setPlan: 'set_plan',
 		updateConfig: 'update_config',
 		deleteConfig: 'delete_config',
 		sendTransferRequest: 'send_change_team_request',
+		cancelTransferRequest: 'cancel_change_team_request',
 		addTag: 'add_resource_tag',
 		removeTag: 'remove_resource_tag',
 		getBackupDownloadLink: 'get_backup_download_link',
+		getBackupSchedule: 'get_backup_schedule',
+		updateBackupSchedule: 'update_backup_schedule',
 		fetchDatabaseTableSchemas: 'fetch_database_table_schemas',
 		fetchSitesDataForExport: 'fetch_sites_data_for_export',
 	},
@@ -72,6 +137,26 @@ export default {
 		route: '/sites/:name',
 		statusBadge({ documentResource: site }) {
 			return { label: site.doc.status }
+		},
+		banner({ documentResource: site }) {
+			if (canRestoreTables(site)) {
+				return {
+					title:
+						'The last update failed and the tables could not be restored. The site stays broken until you <b>Restore Tables</b>.',
+					type: 'error',
+				}
+			}
+			if (site.doc.fatal_site_update && site.doc.status === 'Broken') {
+				return {
+					title:
+						'The last update failed and the site could not be recovered. Contact support to bring it back.',
+					type: 'error',
+				}
+			}
+			if (site.doc.status === 'Archived') {
+				return { title: getArchivalMessage(site.doc), type: 'info' }
+			}
+			return getFrappeUpdateBanner(site.doc, 'This site')
 		},
 		breadcrumbs({ items, documentResource: site }) {
 			let breadcrumbs = []
@@ -141,6 +226,7 @@ export default {
 					'Site Performance Slow Queries',
 					'Site Performance Process List',
 					'Site Performance Request Log',
+					'Site Performance Nginx Logs',
 					'Site Performance Deadlock Report',
 				],
 				nestedChildrenRoutes: [
@@ -192,6 +278,12 @@ export default {
 						path: 'performance/request-log',
 						component: () =>
 							import('../components/site/performance/SiteRequestLogs.vue'),
+					},
+					{
+						name: 'Site Performance Nginx Logs',
+						path: 'performance/nginx-log',
+						component: () =>
+							import('../components/site/performance/SiteNginxLogs.vue'),
 					},
 					{
 						name: 'Site Performance Deadlock Report',
@@ -945,6 +1037,8 @@ export default {
 							filters: {
 								document_type: 'Site Update',
 								document_name: latest.name,
+								// the tab itself opens for support, so the banner must too
+								skip_team_filter_for_system_user_and_support_agent: true,
 							},
 							limit: 1,
 							auto: true,
@@ -954,6 +1048,16 @@ export default {
 						const message = notification?.data?.[0]?.message
 						if (message) {
 							return { title: message, type: 'warning' }
+						}
+						const upgrade = site.doc?.scheduled_version_upgrade
+						if (upgrade) {
+							return {
+								title: `A version upgrade to <b>${upgrade.version}</b> is scheduled for <b>${date(
+									upgrade.scheduled_time,
+									'lll',
+								)}</b>. It shows in this list when it starts.`,
+								type: 'gray',
+							}
 						}
 						const bannerTitle =
 							'Your site is currently on a shared bench. Upgrade to a private bench to configure auto updates and <a href="https://frappecloud.com/shared-hosting#benches" class="underline" target="_blank">more</a>.'
@@ -980,7 +1084,6 @@ export default {
 				icon: icon('activity'),
 				route: 'activity',
 				type: 'list',
-				condition: (site) => site.doc?.status !== 'Archived',
 				list: {
 					doctype: 'Site Activity',
 					filters: (site) => {
@@ -1005,7 +1108,7 @@ export default {
 								if (action == 'Create') {
 									action = 'Site created'
 								}
-								return `${action} by ${row.owner}`
+								return `${action} by ${getActorName(row.owner)}`
 							},
 						},
 						{
@@ -1069,17 +1172,28 @@ export default {
 					fields: ['from_plan', 'to_plan', 'type', 'timestamp', 'owner'],
 					orderBy: 'timestamp desc',
 					columns: [
+						// Every column is drawn from the plan documents the row carries, so
+						// the fieldname only has to be unique for the column key.
 						{
-							label: 'Changed From',
-							fieldname: 'from_plan',
-							class: 'text-ink-gray-6',
-							format(value) {
-								return value || '—'
-							},
+							label: 'Price',
+							fieldname: 'price',
+							type: 'Component',
+							width: 1.2,
+							component: planChangeCell(planPrice),
 						},
 						{
-							label: 'Changed To',
-							fieldname: 'to_plan',
+							label: 'Compute',
+							fieldname: 'compute',
+							type: 'Component',
+							width: 1.3,
+							component: planChangeCell(sitePlanCompute),
+						},
+						{
+							label: 'Storage',
+							fieldname: 'storage',
+							type: 'Component',
+							width: 1.2,
+							component: planChangeCell(sitePlanStorage),
 						},
 						{
 							label: 'Type',
@@ -1095,12 +1209,16 @@ export default {
 							label: 'Changed By',
 							fieldname: 'owner',
 							class: 'text-ink-gray-6',
+							// An email is the widest thing in the row, and the grid sizes a
+							// column to its content, so it needs a share of its own.
+							width: 1.2,
 						},
 						{
 							label: 'Date',
 							fieldname: 'timestamp',
 							type: 'Timestamp',
 							align: 'right',
+							width: 0.8,
 						},
 					],
 				},
@@ -1139,6 +1257,7 @@ export default {
 					},
 					condition() {
 						return (
+							!canRestoreTables(site) &&
 							!site.doc?.has_scheduled_updates &&
 							site.doc.update_information?.update_available &&
 							['Active', 'Inactive', 'Suspended', 'Broken'].includes(
@@ -1166,6 +1285,15 @@ export default {
 							params: { name: site.name },
 						})
 					},
+				},
+				{
+					label: 'Restore Tables',
+					variant: 'solid',
+					slots: {
+						prefix: icon('database'),
+					},
+					condition: () => canRestoreTables(site),
+					onClick: () => confirmRestoreTables(site),
 				},
 				{
 					label: 'Enable Monitoring',
@@ -1228,15 +1356,10 @@ export default {
 					condition: () =>
 						site.doc.status === 'Active' && !site.doc?.setup_wizard_complete,
 					onClick() {
-						if (site.doc.additional_system_user_created) {
-							site.loginAsTeam
-								.submit({ reason: '' })
-								.then((url) => window.open(url, '_blank'))
-						} else {
-							site.loginAsAdmin
-								.submit({ reason: '' })
-								.then((url) => window.open(url, '_blank'))
-						}
+						const login = site.doc.additional_system_user_created
+							? site.loginAsTeam
+							: site.loginAsAdmin
+						openInNewTab(login.submit({ reason: '' }))
 					},
 				},
 				{
@@ -1283,13 +1406,9 @@ export default {
 												'Reason is required. Enter why you are logging in as Administrator before continuing.',
 											)
 										}
-										return site.loginAsAdmin
-											.submit({ reason: values.reason })
-											.then((result) => {
-												let url = result
-												window.open(url, '_blank')
-												hide()
-											})
+										return openInNewTab(
+											site.loginAsAdmin.submit({ reason: values.reason }),
+										).then(() => hide())
 									},
 								})
 							},
@@ -1304,16 +1423,19 @@ export default {
 		{
 			name: 'Site Backup Audit Trail',
 			path: 'backups/audit-trail',
+			meta: { title: 'Backup Audit Trail' },
 			component: () => import('../components/site/SiteBackupAuditTrail.vue'),
 		},
 		{
 			name: 'Site Update',
 			path: 'updates/:id',
+			meta: { title: 'Update' },
 			component: () => import('../pages/SiteUpdate.vue'),
 		},
 		{
 			name: 'Site Migration',
 			path: 'migrations/:id',
+			meta: { title: 'Migration' },
 			component: () => import('../pages/SiteMigration.vue'),
 		},
 	],

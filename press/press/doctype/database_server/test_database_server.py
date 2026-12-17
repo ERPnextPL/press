@@ -1,7 +1,11 @@
 # Copyright (c) 2020, Frappe and Contributors
 # See license.txt
 
-
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import frappe
@@ -11,6 +15,8 @@ from frappe.tests.utils import FrappeTestCase
 
 from press.agent import Agent
 from press.exceptions import MonitorServerDown
+from press.press.doctype.agent_job.agent_job import AgentJob
+from press.press.doctype.database_server import database_server
 from press.press.doctype.database_server.database_server import DatabaseServer
 from press.press.doctype.server.server import BaseServer
 from press.press.doctype.virtual_machine.test_virtual_machine import create_test_virtual_machine
@@ -109,6 +115,76 @@ class TestDatabaseServer(FrappeTestCase):
 				"memory_swap_max": 0.1,
 			},
 		)
+
+	@patch(
+		"press.press.doctype.database_server.database_server.Ansible",
+	)
+	@patch(
+		"press.press.doctype.database_server.database_server.frappe.enqueue_doc",
+		new=foreground_enqueue_doc,
+	)
+	def test_update_mariadb_monitor_password_sets_the_cluster_password_on_the_monitor_user(
+		self, Mock_Ansible: Mock
+	):
+		server = create_test_database_server()
+		server.update_mariadb_monitor_password()
+		Mock_Ansible.assert_called_with(
+			playbook="mariadb_monitor_user.yml",
+			server=server,
+			user=server.ssh_user or "root",
+			port=server.ssh_port or 22,
+			variables={
+				"mariadb_root_password": server.get_password("mariadb_root_password"),
+				"mariadb_monitor_password": frappe.get_doc("Cluster", server.cluster).get_password(
+					"mariadb_monitor_password"
+				),
+			},
+		)
+
+	@patch(
+		"press.press.doctype.database_server.database_server.Ansible",
+	)
+	@patch(
+		"press.press.doctype.database_server.database_server.frappe.enqueue_doc",
+		new=foreground_enqueue_doc,
+	)
+	def test_memory_limits_play_skips_memory_high_on_unified_server(self, Mock_Ansible: MagicMock):
+		server = create_test_database_server()
+		server.is_unified_server = True
+		server.memory_high = 1
+		server.memory_max = 2
+		server.save()
+
+		memory_limits_play = find(
+			Mock_Ansible.call_args_list,
+			lambda call: call.kwargs["playbook"] == "database_memory_limits.yml",
+		)
+		self.assertIsNone(memory_limits_play.kwargs["variables"]["memory_high"])
+		self.assertEqual(memory_limits_play.kwargs["variables"]["memory_max"], 2)
+
+	def test_mariadb_systemd_templates_omit_memory_high_on_unified_server(self):
+		memory_conf = frappe.render_template(
+			"press/playbooks/roles/mariadb_systemd_limits/templates/memory.conf",
+			{"ansible_memtotal_mb": 16384, "is_unified_server": True},
+			is_path=True,
+		)
+		memory_custom_conf = frappe.render_template(
+			"press/playbooks/roles/mariadb_systemd_limits/templates/memory-custom.conf",
+			{"memory_high": "", "memory_max": 7, "memory_swap_max": 0.1},
+			is_path=True,
+		)
+
+		self.assertEqual(memory_conf, "[Service]\nMemoryMax=15G\nMemorySwapMax=100M")
+		self.assertEqual(memory_custom_conf, "[Service]\nMemoryMax=7G\nMemorySwapMax=0.1G")
+
+	def test_mariadb_systemd_template_keeps_memory_high_on_database_server(self):
+		memory_conf = frappe.render_template(
+			"press/playbooks/roles/mariadb_systemd_limits/templates/memory.conf",
+			{"ansible_memtotal_mb": 16384},
+			is_path=True,
+		)
+
+		self.assertEqual(memory_conf, "[Service]\nMemoryHigh=14G\nMemoryMax=15G\nMemorySwapMax=100M")
 
 	@patch(
 		"press.press.doctype.database_server.database_server.Ansible",
@@ -228,6 +304,20 @@ class TestDatabaseServer(FrappeTestCase):
 			int(15007.248 * 0.65),
 		)
 
+	@patch("press.press.doctype.database_server.database_server.Ansible", new=Mock())
+	@patch(
+		"press.press.doctype.database_server.database_server.frappe.enqueue_doc",
+		new=foreground_enqueue_doc,
+	)
+	def test_adjust_memory_config_sets_memory_high_to_zero_on_unified_server(self):
+		server = create_test_database_server()
+		server.is_unified_server = True
+		server.save()
+		server.adjust_memory_config()
+		server.reload()
+		self.assertEqual(server.memory_high, 0)
+		self.assertEqual(server.memory_max, round(server.ram_for_mariadb / 1024, 3))
+
 	@patch("press.api.server.prometheus_instant_value")
 	def test_is_mariadb_up_reads_the_currently_scraped_mysql_up_value(self, mysql_up: Mock):
 		server = create_test_database_server()
@@ -245,16 +335,15 @@ class TestDatabaseServer(FrappeTestCase):
 		)
 
 	@patch("press.api.server.prometheus_instant_value")
-	def test_is_mariadb_up_treats_missing_monitoring_data_as_up(self, mysql_up: Mock):
-		# A server without monitoring, or one Prometheus can't be reached for, must not look
-		# down — that would block actions that depend on the check.
+	def test_is_mariadb_up_treats_missing_monitoring_data_as_down(self, mysql_up: Mock):
+		# A one-shot restore a user triggers must not run on a guess, so it asks for proof.
 		server = create_test_database_server()
 
 		mysql_up.return_value = None
-		self.assertTrue(server.is_mariadb_up(), "No monitoring data should count as up")
+		self.assertFalse(server.is_mariadb_up(), "No monitoring data means no proof")
 
 		mysql_up.side_effect = MonitorServerDown("Unable to connect to monitor server")
-		self.assertTrue(server.is_mariadb_up(), "An unreachable monitor server should count as up")
+		self.assertFalse(server.is_mariadb_up(), "An unreachable monitor server means no proof")
 
 	@patch("press.api.server.get_decrypted_password", new=Mock(return_value="password"))
 	@patch("press.api.server.requests.get")
@@ -267,3 +356,218 @@ class TestDatabaseServer(FrappeTestCase):
 		from press.api.server import prometheus_instant_value
 
 		self.assertIsNone(prometheus_instant_value('mysql_up{instance="m1",job="mariadb"}'))
+
+	@patch.object(Agent, "purge_binlogs_by_size_limit")
+	def test_binlog_purge_skipped_while_a_recent_purge_job_is_open(self, purge: Mock):
+		server = create_test_database_server()
+		create_test_binlog_purge_job(server, "Undelivered", hours_ago=0.1)
+
+		server.purge_binlogs_by_configured_size_limit()
+
+		purge.assert_not_called()
+
+	@patch.object(Agent, "purge_binlogs_by_size_limit")
+	def test_binlog_purge_runs_when_the_open_purge_job_is_older_than_an_hour(self, purge: Mock):
+		# An undelivered job from months ago used to skip the purge forever, and the disk filled up.
+		server = create_test_database_server()
+		create_test_binlog_purge_job(server, "Undelivered", hours_ago=24 * 30)
+
+		server.purge_binlogs_by_configured_size_limit()
+
+		purge.assert_called_once()
+
+	@patch.object(Agent, "purge_binlogs_by_size_limit")
+	def test_binlog_purge_waits_an_hour_after_a_failed_purge(self, purge: Mock):
+		# A purge that MariaDB refuses fails again on the next run, so do not repeat it every 10 minutes
+		server = create_test_database_server()
+		create_test_binlog_purge_job(server, "Failure", hours_ago=0.1)
+
+		server.purge_binlogs_by_configured_size_limit()
+
+		purge.assert_not_called()
+
+	@patch.object(database_server, "log_error")
+	def test_binlog_purge_logs_an_error_when_it_starts_to_fail(self, log_error: Mock):
+		server = create_test_database_server()
+		create_test_binlog_purge_job(server, "Success", hours_ago=2)
+		job = create_test_binlog_purge_job(server, "Failure", hours_ago=1)
+
+		database_server.process_purge_binlogs_by_size_limit_job_update(job)
+
+		log_error.assert_called_once_with(
+			"Binlog Purge Failed", server=server.name, reference_doctype="Agent Job", reference_name=job.name
+		)
+
+	@patch.object(database_server, "log_error")
+	def test_binlog_purge_does_not_log_again_while_it_keeps_failing(self, log_error: Mock):
+		server = create_test_database_server()
+		create_test_binlog_purge_job(server, "Failure", hours_ago=2)
+		job = create_test_binlog_purge_job(server, "Failure", hours_ago=1)
+
+		database_server.process_purge_binlogs_by_size_limit_job_update(job)
+
+		log_error.assert_not_called()
+
+	@patch.object(database_server, "log_error")
+	def test_binlog_purge_logs_again_when_the_previous_failure_is_older_than_three_hours(
+		self, log_error: Mock
+	):
+		server = create_test_database_server()
+		create_test_binlog_purge_job(server, "Failure", hours_ago=48)
+		job = create_test_binlog_purge_job(server, "Failure", hours_ago=1)
+
+		database_server.process_purge_binlogs_by_size_limit_job_update(job)
+
+		log_error.assert_called_once()
+
+	@patch("press.press.doctype.agent_job.agent_job_notifications.frappe.db.commit", new=Mock())
+	def test_failed_binlog_purge_does_not_notify_the_team_of_a_dedicated_server(self):
+		from press.press.doctype.agent_job.agent_job_notifications import send_job_failure_notification
+		from press.press.doctype.team.test_team import create_test_team
+
+		server = create_test_database_server()
+		frappe.db.set_value("Database Server", server.name, {"team": create_test_team().name, "public": 0})
+		job = create_test_binlog_purge_job(server, "Failure", hours_ago=0.1)
+
+		send_job_failure_notification(job)
+
+		self.assertFalse(
+			frappe.db.exists("Press Notification", {"document_type": "Agent Job", "document_name": job.name})
+		)
+
+	@patch.object(Agent, "purge_binlog", return_value=False)
+	@patch.object(DatabaseServer, "get_binlogs_raw_data")
+	def test_manual_binlog_purge_fails_when_mariadb_keeps_the_binlogs(self, binlogs: Mock, purge: Mock):
+		binlogs.return_value = {
+			"binlogs_in_disk": [{"name": "mysql-bin.000041"}, {"name": "mysql-bin.000042"}]
+		}
+		server = create_test_database_server()
+
+		with self.assertRaisesRegex(
+			frappe.ValidationError, "The binlogs up to mysql-bin.000041 are still on disk"
+		):
+			server.purge_binlogs("mysql-bin.000041")
+
+		purge.assert_called_once_with(database_server=server, to_binlog="mysql-bin.000042")
+
+	@patch.object(database_server, "log_error")
+	@patch.object(database_server.subprocess, "check_output")
+	def test_force_purge_shows_the_script_message_when_nothing_to_purge(self, ssh: Mock, log_error: Mock):
+		ssh.side_effect = subprocess.CalledProcessError(
+			3, "ssh", output=b"#### Welcome ####\nNo binlogs found. Nothing to purge.\n"
+		)
+		server = create_test_database_server()
+
+		with self.assertRaisesRegex(frappe.ValidationError, "^No binlogs found. Nothing to purge.$"):
+			server.purge_binlogs_forcefully(10)
+
+		log_error.assert_not_called()
+
+
+def create_test_binlog_purge_job(server: DatabaseServer, status: str, hours_ago: float) -> AgentJob:
+	"""Purge agent job inserted straight into the db, so no HTTP request gets queued."""
+	creation = frappe.utils.add_to_date(None, hours=-hours_ago)
+	job = frappe.get_doc(
+		{
+			"doctype": "Agent Job",
+			"job_type": "Purge Binlogs By Size Limit",
+			"status": status,
+			"server": server.name,
+			"server_type": "Database Server",
+			"request_method": "POST",
+			"request_path": "database/binlogs/purge_by_size_limit",
+			"request_data": "{}",
+			"creation": creation,
+			"modified": creation,
+		}
+	)
+	job.db_insert()
+	return job
+
+
+class TestForcePurgeBinlogsScript(FrappeTestCase):
+	def setUp(self):
+		self.binlog_dir = Path(tempfile.mkdtemp())
+		self.addCleanup(shutil.rmtree, self.binlog_dir)
+		stub_bin = self.binlog_dir / "bin"
+		stub_bin.mkdir()
+		(stub_bin / "systemctl").write_text(f'#!/bin/sh\necho "$@" > {self.binlog_dir}/systemctl.log\n')
+		(stub_bin / "systemctl").chmod(0o755)
+		# Prints the checkpoint file if a test sets one, else the binlog it reads, as after a clean rotation
+		(stub_bin / "mysqlbinlog").write_text(
+			f'#!/bin/sh\ncp="$(cat {self.binlog_dir}/checkpoint 2>/dev/null || basename "$1")"\n'
+			'echo "# at 256 Binlog checkpoint $cp"\n'
+		)
+		(stub_bin / "mysqlbinlog").chmod(0o755)
+		self.env = {
+			**os.environ,
+			"BINLOG_DIR": str(self.binlog_dir),
+			"PATH": f"{stub_bin}:{os.environ['PATH']}",
+		}
+
+	def create_binlogs(self, count: int):
+		names = [f"mysql-bin.{number:06d}" for number in range(1, count + 1)]
+		for name in names:
+			(self.binlog_dir / name).write_text("binlog")
+		(self.binlog_dir / "mysql-bin.index").write_text("".join(f"{self.binlog_dir}/{n}\n" for n in names))
+
+	def run_script(self, no_of_binlogs: int) -> subprocess.CompletedProcess:
+		script = Path(database_server.__file__).with_name("force_purge_binlogs.sh")
+		return subprocess.run(
+			["bash", str(script), str(no_of_binlogs)], env=self.env, capture_output=True, text=True
+		)
+
+	def binlogs_on_disk(self) -> list[str]:
+		return sorted(p.name for p in self.binlog_dir.glob("mysql-bin.[0-9]*"))
+
+	def binlogs_in_index(self) -> list[str]:
+		return [Path(line).name for line in (self.binlog_dir / "mysql-bin.index").read_text().splitlines()]
+
+	def test_force_purge_keeps_the_newest_binlog_when_asked_to_delete_all(self):
+		# Crash recovery reads the newest binlog. Without it, MariaDB did not start after a disk-full crash.
+		self.create_binlogs(3)
+
+		result = self.run_script(130)
+
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual(self.binlogs_on_disk(), ["mysql-bin.000003"])
+		self.assertEqual(self.binlogs_in_index(), ["mysql-bin.000003"])
+		self.assertEqual((self.binlog_dir / "systemctl.log").read_text().strip(), "restart mariadb")
+
+	def test_force_purge_removes_deleted_binlogs_from_the_index(self):
+		# The old script left the index unchanged when it emptied it, so MariaDB failed on a missing file.
+		self.create_binlogs(5)
+
+		self.run_script(2)
+
+		self.assertEqual(self.binlogs_on_disk(), ["mysql-bin.000003", "mysql-bin.000004", "mysql-bin.000005"])
+		self.assertEqual(self.binlogs_in_index(), self.binlogs_on_disk())
+		self.assertFalse((self.binlog_dir / "mysql-bin.index.tmp").exists())
+
+	def test_force_purge_fails_without_a_change_when_only_the_newest_binlog_is_left(self):
+		self.create_binlogs(1)
+
+		result = self.run_script(5)
+
+		self.assertEqual(result.returncode, 3)
+		self.assertIn("Nothing to purge", result.stderr)
+		self.assertEqual(self.binlogs_on_disk(), ["mysql-bin.000001"])
+		self.assertFalse((self.binlog_dir / "systemctl.log").exists())
+
+	def test_force_purge_keeps_the_binlogs_from_the_last_checkpoint_onward(self):
+		# After a rotation the checkpoint can still point one binlog back, and recovery reads from there.
+		self.create_binlogs(5)
+		(self.binlog_dir / "checkpoint").write_text("mysql-bin.000004")
+
+		self.run_script(130)
+
+		self.assertEqual(self.binlogs_on_disk(), ["mysql-bin.000004", "mysql-bin.000005"])
+		self.assertEqual(self.binlogs_in_index(), self.binlogs_on_disk())
+
+	def test_force_purge_keeps_the_newest_two_binlogs_when_the_checkpoint_cannot_be_read(self):
+		self.create_binlogs(5)
+		(self.binlog_dir / "checkpoint").write_text("")
+
+		self.run_script(130)
+
+		self.assertEqual(self.binlogs_on_disk(), ["mysql-bin.000004", "mysql-bin.000005"])

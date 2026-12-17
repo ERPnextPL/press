@@ -43,15 +43,13 @@ def get_boot():
 	return frappe._dict(
 		frappe_version=frappe.__version__,
 		press_dashboard_sentry_dsn=frappe.conf.press_dashboard_sentry_dsn or "",
-		press_frontend_posthog_host=frappe.conf.posthog_host or "",
-		press_frontend_posthog_project_id=frappe.conf.posthog_project_id or "",
 		pulse_telemetry=pulse_boot_config(team=default_team),
 		press_site_name=frappe.conf.site,
 		site_name=frappe.local.site,
 		default_team=default_team,
 		account_disabled=bool(get_disabled_team_of_user(frappe.session.user)),
 		valid_teams=get_valid_teams_for_user(frappe.session.user),
-		chat_enabled=chat_enabled(),
+		chat_enabled=chat_enabled(default_team),
 		is_system_user=frappe.session.data.user_type == "System User",
 		verify_cards_with_micro_charge=frappe.db.get_single_value(
 			"Press Settings", "verify_cards_with_micro_charge"

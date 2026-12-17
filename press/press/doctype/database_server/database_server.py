@@ -8,6 +8,7 @@ import re
 import subprocess
 from datetime import datetime
 from ipaddress import ip_network
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import frappe
@@ -18,6 +19,7 @@ from frappe.core.utils import find
 from frappe.utils import cint, flt, now_datetime
 from frappe.utils.password import get_decrypted_password
 
+from press.access.staff_roles import safe_for_readers
 from press.api.client import dashboard_whitelist
 from press.exceptions import MonitorServerDown
 from press.overrides import get_permission_query_conditions_for_doctype
@@ -28,6 +30,7 @@ from press.press.doctype.database_server_mariadb_variable.database_server_mariad
 from press.press.doctype.s3_storage_plan.s3_storage_plan import AUDIT_LOG_STORAGE_PLAN
 from press.press.doctype.server.server import PUBLIC_SERVER_AUTO_ADD_STORAGE_MIN, Agent, BaseServer, Server
 from press.runner import Ansible
+from press.security import fail2ban
 from press.utils import get_press_base_url, log_error
 from press.utils.database import find_db_disk_info, parse_du_output_of_mysql_directory
 from press.utils.jobs import has_job_timeout_exceeded
@@ -155,6 +158,7 @@ class DatabaseServer(BaseServer):
 		uploaded_binlogs_retention_days: DF.Int
 		virtual_machine: DF.Link | None
 		wazuh_agent_status: DF.Data | None
+		wazuh_install_last_attempt: DF.Datetime | None
 	# end: auto-generated types
 
 	"""
@@ -357,6 +361,10 @@ class DatabaseServer(BaseServer):
 				self.get_mariadb_variable_value("max_connections", return_default_if_not_found=True)
 			),
 			"expire_logs_days": frappe.utils.cint(
+				self.get_mariadb_variable_value("binlog_expire_logs_seconds")
+			)
+			// (24 * 60 * 60)
+			or frappe.utils.cint(
 				self.get_mariadb_variable_value("expire_logs_days", return_default_if_not_found=True)
 			),
 		}
@@ -409,7 +417,7 @@ class DatabaseServer(BaseServer):
 			},
 			{
 				"action": "Forcefully Purge Binlogs",
-				"description": "Use this in case of disk full issues",
+				"description": 'Use this in case of <span class="text-red-600">disk full</span> issues',
 				"button_label": "Purge",
 				"condition": self.status == "Active",
 				"doc_method": "purge_binlogs_forcefully",
@@ -513,7 +521,7 @@ class DatabaseServer(BaseServer):
 
 	def _update_memory_limits(self):
 		self.memory_swap_max = self.memory_swap_max or 0.1
-		if not self.memory_high or not self.memory_max:
+		if not self.memory_max or not (self.memory_high or self.is_unified_server):
 			return
 		ansible = Ansible(
 			playbook="database_memory_limits.yml",
@@ -522,7 +530,7 @@ class DatabaseServer(BaseServer):
 			port=self.ssh_port or 22,
 			variables={
 				"server": self.name,
-				"memory_high": self.memory_high,
+				"memory_high": self.mariadb_memory_high,
 				"memory_max": self.memory_max,
 				"memory_swap_max": self.memory_swap_max,
 			},
@@ -530,6 +538,11 @@ class DatabaseServer(BaseServer):
 		play = ansible.run()
 		if play.status == "Failure":
 			log_error("Database Server Update Memory Limits Error", server=self.name)
+
+	@property
+	def mariadb_memory_high(self) -> float | None:
+		# Unified servers share RAM with the benches, so do not throttle MariaDB
+		return None if self.is_unified_server else self.memory_high
 
 	def update_mariadb_system_variables(self):
 		variables_to_update = self.get_variables_to_update()
@@ -634,7 +647,7 @@ class DatabaseServer(BaseServer):
 		self.run_press_job("Upgrade MariaDB")
 
 	def upgrade_mariadb(self):
-		frappe.enqueue_doc(self.doctype, self.name, "_upgrade_mariadb", timeout=1800)
+		frappe.enqueue_doc(self.doctype, self.name, "_upgrade_mariadb", timeout=3600)
 
 	def _upgrade_mariadb(self, throw_on_failure: bool = False):
 		ansible = Ansible(
@@ -731,7 +744,9 @@ class DatabaseServer(BaseServer):
 		update_variables_synchronously: bool = False,  # This will run the job in same thread
 	):
 		"""Add or update MariaDB variable on the server"""
-		if not skip and not value:
+		if not skip and (
+			(value_type == "value_int" and value is None) or (value_type != "value_int" and not value)
+		):
 			frappe.throw("Please provide a value for this MariaDB variable, or mark it as skippable.")
 
 		self.flags.update_mariadb_system_variables_synchronously = update_variables_synchronously
@@ -779,6 +794,7 @@ class DatabaseServer(BaseServer):
 			self.save(ignore_permissions=True)
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def get_mariadb_variable_value(  # noqa: C901
 		self, variable: str, return_default_if_not_found: bool = False
 	) -> str | int | float | None:
@@ -801,6 +817,8 @@ class DatabaseServer(BaseServer):
 					return 200
 				case "expire_logs_days":
 					return 14
+				case "binlog_expire_logs_seconds":
+					return 14 * 24 * 60 * 60
 		return None
 
 	@dashboard_whitelist()
@@ -828,7 +846,14 @@ class DatabaseServer(BaseServer):
 		self.binlog_retention_days = days
 		# From MariaDB 10.6.1, expire_logs_days is alias of binlog_expire_logs_seconds
 		# https://mariadb.com/docs/server/ha-and-performance/standard-replication/replication-and-binary-log-system-variables#expire_logs_days
-		self.add_or_update_mariadb_variable("expire_logs_days", "value_str", str(days), save=True)
+		# Remove expire_logs_days from child table
+		if expire_logs_days := find(
+			self.mariadb_system_variables, lambda x: x.mariadb_variable == "expire_logs_days"
+		):
+			self.remove(expire_logs_days)
+		self.add_or_update_mariadb_variable(
+			"binlog_expire_logs_seconds", "value_str", str(days * 24 * 60 * 60), save=True
+		)
 
 	@dashboard_whitelist()
 	def update_binlog_size_limit(self, enabled: bool, percent_of_disk_size: int):
@@ -887,6 +912,7 @@ class DatabaseServer(BaseServer):
 				user=self.ssh_user or "root",
 				port=self.ssh_port or 22,
 				variables={
+					"fail2ban_ignore_ips": fail2ban.ignore_ips(),
 					"server_type": self.doctype,
 					"server": self.name,
 					"workers": "2",
@@ -901,6 +927,7 @@ class DatabaseServer(BaseServer):
 					"allocator": self.memory_allocator.lower(),
 					"db_port": self.db_port or 3306,
 					"mariadb_root_password": config.mariadb_root_password,
+					"mariadb_monitor_password": config.mariadb_monitor_password,
 					"certificate_private_key": config.certificate.get_private_key(),
 					"certificate_full_chain": config.certificate.full_chain,
 					"certificate_intermediate_chain": config.certificate.intermediate_chain,
@@ -951,6 +978,7 @@ class DatabaseServer(BaseServer):
 				agent_repository_url=self.get_agent_repository_url(),
 				agent_branch=self.get_agent_repository_branch(),
 				mariadb_root_password=self.get_password("mariadb_root_password"),
+				mariadb_monitor_password=self.get_mariadb_monitor_password(),
 				certificate=certificate,
 				monitoring_password=frappe.get_doc("Cluster", self.cluster).get_password(
 					"monitoring_password"
@@ -959,6 +987,32 @@ class DatabaseServer(BaseServer):
 				kibana_password=kibana_password,
 			)
 		)
+
+	def get_mariadb_monitor_password(self) -> str:
+		return frappe.get_doc("Cluster", self.cluster).get_password("mariadb_monitor_password")
+
+	@frappe.whitelist(methods=["POST"])
+	def update_mariadb_monitor_password(self):
+		frappe.enqueue_doc(
+			self.doctype,
+			self.name,
+			"_update_mariadb_monitor_password",
+			queue="long",
+			timeout=1200,
+			enqueue_after_commit=True,
+		)
+
+	def _update_mariadb_monitor_password(self):
+		Ansible(
+			playbook="mariadb_monitor_user.yml",
+			server=self,
+			user=self._ssh_user(),
+			port=self._ssh_port(),
+			variables={
+				"mariadb_root_password": self.get_password("mariadb_root_password"),
+				"mariadb_monitor_password": self.get_mariadb_monitor_password(),
+			},
+		).run()
 
 	def ansible_run(self, command: str) -> dict[str, str]:
 		inventory = f"{self.name},"
@@ -1219,6 +1273,7 @@ class DatabaseServer(BaseServer):
 				variables={
 					"private_ip": self.private_ip,
 					"mariadb_root_password": mariadb_root_password,
+					"mariadb_monitor_password": self.get_mariadb_monitor_password(),
 				},
 			)
 			play = ansible.run()
@@ -1363,6 +1418,7 @@ class DatabaseServer(BaseServer):
 		except Exception:
 			self.stop_billing_unless_logging()
 			raise
+		self.create_log("Audit Log", "Database audit logging enabled")
 
 	def update_database_audit_log(self, capture_reads: bool, retention_days: int):
 		"""Retention is only read by the cleanup job, so only a mode change reaches MariaDB."""
@@ -1482,6 +1538,7 @@ class DatabaseServer(BaseServer):
 		except Exception:
 			self.settle_audit_log_status()
 			raise
+		self.create_log("Audit Log", "Database audit logging disabled")
 
 	def stop_billing_unless_logging(self):
 		"""Enable failed, so drop the subscription it created unless logs are stored."""
@@ -1571,6 +1628,7 @@ class DatabaseServer(BaseServer):
 		frappe.db.set_value("Subscription", self.audit_log_subscription, "enabled", cint(bool(billable)))
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def get_audit_logs(self, start: int = 0, limit: int = 10):
 		return {
 			"logs": frappe.get_all(
@@ -1888,13 +1946,14 @@ class DatabaseServer(BaseServer):
 		)
 
 	def is_mariadb_up(self) -> bool:
-		"""Whether mysqld_exporter last scraped MariaDB as up; unknown counts as up."""
+		"""Whether mysqld_exporter last scraped MariaDB as up; without metrics, count it down."""
 		from press.api.server import prometheus_instant_value
 
 		try:
-			return prometheus_instant_value(f"""mysql_up{{instance="{self.name}",job="mariadb"}}""") != 0
+			value = prometheus_instant_value(f"""mysql_up{{instance="{self.name}",job="mariadb"}}""")
 		except MonitorServerDown:
-			return True
+			return False
+		return bool(value)
 
 	def get_stalks(self):
 		if self.agent.should_skip_requests():
@@ -2037,7 +2096,7 @@ class DatabaseServer(BaseServer):
 		if not self.ram:
 			return
 
-		self.memory_high = round(max(self.ram_for_mariadb / 1024 - 1, 1), 3)
+		self.memory_high = 0 if self.is_unified_server else round(max(self.ram_for_mariadb / 1024 - 1, 1), 3)
 		self.memory_max = round(max(self.ram_for_mariadb / 1024, 2), 3)
 
 		max_recommended_connections = max(50, self.recommended_max_db_connections)
@@ -2219,6 +2278,7 @@ class DatabaseServer(BaseServer):
 		return "System"
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def get_mariadb_variables(self):
 		try:
 			agent = Agent(self.name, "Database Server")
@@ -2238,6 +2298,7 @@ class DatabaseServer(BaseServer):
 		return self.agent.fetch_binlog_list()
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def get_binlogs_info(self):
 		data = self.get_binlogs_raw_data()
 		binlogs = data.get("binlogs_in_disk", [])
@@ -2251,6 +2312,7 @@ class DatabaseServer(BaseServer):
 		return [binlog for binlog in binlogs if binlog.get("name") != current_binlog]
 
 	@frappe.whitelist()
+	@safe_for_readers
 	def get_binlog_summary(self):
 		binlogs_in_disk = self.get_binlogs_raw_data().get("binlogs_in_disk", [])
 		no_of_binlogs = len(binlogs_in_disk)
@@ -2276,6 +2338,7 @@ Latest binlog : {latest_binlog.get("name", "")} - {last_binlog_size_mb} MB {last
 		frappe.msgprint(message, "Binlog Summary")
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def get_binlogs_indexing_status(self):
 		if not self.enable_binlog_indexing:
 			frappe.throw(
@@ -2319,13 +2382,20 @@ Latest binlog : {latest_binlog.get("name", "")} - {last_binlog_size_mb} MB {last
 			if new_binlog_than_requested not in binlogs_in_disk:
 				return
 
-			self.agent.purge_binlog(database_server=self, to_binlog=new_binlog_than_requested)
-			frappe.msgprint(f"Purged to {to_binlog}", "Successfully purged binlogs")
+			purged = self.agent.purge_binlog(database_server=self, to_binlog=new_binlog_than_requested)
+			# A failed purge can still delete some binlogs
 			if self.enable_binlog_indexing:
 				self.sync_binlogs_info(index_binlogs=False, upload_binlogs=False)
 		except Exception as e:
 			frappe.throw(f"Failed to purge binlogs. Please try again later. {e!s}")
 			raise e
+
+		if not purged:
+			frappe.throw(
+				f"The binlogs up to {to_binlog} are still on disk. MariaDB can be down, or crash recovery "
+				"or a replica can still need them. Check the database server and try again."
+			)
+		frappe.msgprint(f"Purged to {to_binlog}", "Successfully purged binlogs")
 
 	@dashboard_whitelist()
 	def purge_binlogs_forcefully(self, no_of_binlogs: int):
@@ -2337,40 +2407,7 @@ Latest binlog : {latest_binlog.get("name", "")} - {last_binlog_size_mb} MB {last
 
 		proxy = frappe.db.get_value("Proxy Server", {"status": "Active", "cluster": self.cluster}, "name")
 
-		script = f"""
-#!/usr/bin/env bash
-set -e
-
-BINLOG_DIR="/var/lib/mysql"
-INDEX_FILE="$BINLOG_DIR/mysql-bin.index"
-DELETE_N="${1:-0}"
-
-[ "$DELETE_N" -eq 0 ] && exit 0
-
-# List only actual binlog files (exclude index!)
-BINLOGS=$(ls "$BINLOG_DIR"/mysql-bin.[0-9]* 2>/dev/null | sort -V || true)
-
-TOTAL=$(printf "%s\n" $BINLOGS | wc -l)
-[ "$TOTAL" -eq 0 ] && exit 0
-
-# Cap delete count
-[ "$DELETE_N" -gt "$TOTAL" ] && DELETE_N="$TOTAL"
-
-TO_DELETE=$(printf "%s\n" $BINLOGS | head -n "$DELETE_N")
-
-# Delete binlogs
-rm -f $TO_DELETE
-
-# Fix index if it exists
-if [ -f "$INDEX_FILE" ]; then
-  grep -vF -f <(printf "%s\n" $TO_DELETE) "$INDEX_FILE" > "$INDEX_FILE.tmp"
-  mv "$INDEX_FILE.tmp" "$INDEX_FILE"
-  chown mysql:mysql "$INDEX_FILE"
-fi
-
-# Restart mariadb, as it could be stuck due to full disk
-systemctl restart mariadb
-"""
+		script = Path(__file__).with_name("force_purge_binlogs.sh").read_text()
 
 		is_failed = False
 		try:
@@ -2397,8 +2434,13 @@ systemctl restart mariadb
 				stderr=subprocess.STDOUT,
 				timeout=120,
 			)
-		except Exception:
-			log_error("Failed to purge binlogs on server")
+		except subprocess.CalledProcessError as e:
+			if e.returncode == 3:  # Nothing to purge. See force_purge_binlogs.sh
+				frappe.throw(e.output.decode().strip().splitlines()[-1])
+			log_error("Failed to purge binlogs on server", output=e.output)
+			is_failed = True
+		except Exception as e:
+			log_error("Failed to purge binlogs on server", output=getattr(e, "output", None))
 			is_failed = True
 
 		if is_failed:
@@ -2422,7 +2464,26 @@ systemctl restart mariadb
 		if binlog_limit_in_gb == 0:
 			return
 
+		if self.has_recent_binlog_purge_job():
+			return
+
 		self.agent.purge_binlogs_by_size_limit(self, max_binlog_gb=binlog_limit_in_gb)
+
+	def has_recent_binlog_purge_job(self) -> bool:
+		"""Agent job deduplication is off by default, so an undelivered or a failing purge would repeat every
+		10 minutes. Wait an hour for these. Older open jobs are stuck, and must not stop the purge forever."""
+		return bool(
+			frappe.db.exists(
+				"Agent Job",
+				{
+					"job_type": "Purge Binlogs By Size Limit",
+					"status": ("in", ("Undelivered", "Pending", "Running", "Failure")),
+					"server_type": self.doctype,
+					"server": self.name,
+					"creation": (">", frappe.utils.add_to_date(None, hours=-1)),
+				},
+			)
+		)
 
 	@dashboard_whitelist()
 	def enable_binlog_indexing_service(self):
@@ -3168,6 +3229,33 @@ def process_remove_binlogs_from_indexer_agent_job_update(job: AgentJob):
 		},
 		"indexed",
 		0,
+	)
+
+
+def process_purge_binlogs_by_size_limit_job_update(job: AgentJob):
+	"""Alert once when the purge starts to fail. MariaDB gives the reason in the job output."""
+	if job.status != "Failure" or previous_binlog_purge_job_status(job) == "Failure":
+		return
+
+	log_error(
+		"Binlog Purge Failed", server=job.server, reference_doctype=job.doctype, reference_name=job.name
+	)
+
+
+def previous_binlog_purge_job_status(job: AgentJob) -> str | None:
+	# Purges run hourly. Without a lower bound, a server with no earlier purge scans the whole table.
+	return frappe.db.get_value(
+		"Agent Job",
+		[
+			["job_type", "=", job.job_type],
+			["server_type", "=", job.server_type],
+			["server", "=", job.server],
+			["status", "in", ("Success", "Failure")],
+			["creation", ">", frappe.utils.add_to_date(job.creation, hours=-3)],
+			["creation", "<", job.creation],
+		],
+		"status",
+		order_by="creation desc",
 	)
 
 

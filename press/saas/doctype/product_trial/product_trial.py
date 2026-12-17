@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import frappe
 import frappe.utils
@@ -14,6 +14,13 @@ from frappe.utils.data import get_url
 from press.utils import log_error
 from press.utils.jobs import has_job_timeout_exceeded
 from press.utils.unique_name_generator import generate as generate_random_name
+
+if TYPE_CHECKING:
+	from press.press.doctype.site.site import Site
+
+# A site update marks a site Broken before its recovery job finishes
+BROKEN_STANDBY_SITE_GRACE_HOURS = 2
+BROKEN_STANDBY_SITES_PER_SERVER = 5
 
 
 class ProductTrial(Document):
@@ -25,7 +32,6 @@ class ProductTrial(Document):
 	if TYPE_CHECKING:
 		from frappe.types import DF
 
-		from press.press.doctype.site.site import Site
 		from press.saas.doctype.hybrid_pool_item.hybrid_pool_item import HybridPoolItem
 		from press.saas.doctype.product_trial_app.product_trial_app import ProductTrialApp
 		from press.saas.doctype.product_trial_help_text.product_trial_help_text import ProductTrialHelpText
@@ -103,8 +109,10 @@ class ProductTrial(Document):
 		team: str | None = None,
 		cluster: str | None = None,
 		account_request: str | None = None,
+		product_trial_request: str | None = None,
 	):
 		from press.press.doctype.site.site import Site, get_plan_config
+		from press.saas.doctype.grove_trial_key.grove_trial_key import GroveTrialKey
 
 		if Site.exists(subdomain, domain):
 			frappe.throw("A site with this subdomain already exists. Please choose a different subdomain.")
@@ -113,7 +121,7 @@ class ProductTrial(Document):
 
 		standby_site = self.get_standby_site(cluster, account_request)
 
-		trial_end_date = frappe.utils.add_days(None, self.trial_days or 14)
+		trial_end_date = None if self.trial_days == -1 else frappe.utils.add_days(None, self.trial_days or 14)
 		agent_jobs = []
 		plan = self.trial_plan
 
@@ -128,6 +136,10 @@ class ProductTrial(Document):
 				apps_site_config = get_app_subscriptions_site_config([d.app for d in self.apps], standby_site)
 				site._update_configuration(apps_site_config, save=False)
 				site._update_configuration(get_plan_config(plan), save=False)
+				# fc_team and the Grove key ride in the communication secret's config job; the
+				# after-commit sync in Site.on_update then no-ops instead of raising a second job
+				site.sync_fc_team_config()
+				GroveTrialKey.assign(site, self.name, product_trial_request)
 				site.signup_time = frappe.utils.now()
 				communication_secret_job = site.generate_saas_communication_secret(
 					create_agent_job=True, save=False
@@ -174,6 +186,8 @@ class ProductTrial(Document):
 			site._update_configuration(apps_site_config, save=False)
 			site._update_configuration(get_plan_config(plan), save=False)
 			site.generate_saas_communication_secret(create_agent_job=False, save=False)
+			site.name = site_domain  # what the insert names it; the key's record takes it first
+			GroveTrialKey.assign(site, self.name, product_trial_request)
 			site.insert()
 			if agent_job_name := site.flags.get("new_site_agent_job_name", None):
 				agent_jobs.append({"agent_job": agent_job_name, "purpose": "Create Site"})
@@ -234,7 +248,7 @@ class ProductTrial(Document):
 		return proxy_servers_for_available_clusters
 
 	def set_site_domain(self, site: Site, site_domain: str):
-		agent_jobs: list = []
+		agent_jobs: list[dict] = []
 		if not site_domain:
 			return agent_jobs
 
@@ -246,7 +260,6 @@ class ProductTrial(Document):
 				{
 					"agent_job": add_domain_to_upstream_job,
 					"purpose": "Add Domain to Upstream",
-					"required_for_completion": False,
 				}
 			)
 		if add_domain_job := site.add_domain_to_config(site_domain):
@@ -326,6 +339,8 @@ class ProductTrial(Document):
 			"standby_for_product": self.name,
 			"status": "Active",
 			"bench": ("in", latest_benches),
+			# A signup that matches no hybrid rule must not get a site built for one
+			"hybrid_for": ("is", "not set"),
 		}
 		if cluster:
 			filters["cluster"] = cluster
@@ -648,12 +663,46 @@ def archive_standby_sites_of_disabled_pooling_products():
 			frappe.db.rollback()
 
 
-def archive_standby_site(site: str):
+def archive_broken_standby_sites():
+	"""Archive standby sites that broke. They are never handed out and nothing else removes them."""
+	sites = frappe.get_all(
+		"Site",
+		filters={
+			"is_standby": True,
+			"status": "Broken",
+			"modified": ("<", frappe.utils.add_to_date(None, hours=-BROKEN_STANDBY_SITE_GRACE_HOURS)),
+		},
+		fields=["name", "server"],
+		order_by="modified asc",
+	)
+	archived_per_server: dict[str, int] = {}
+	for site in sites:
+		if has_job_timeout_exceeded():
+			return
+		# Each archive also queues NGINX jobs, so a server with many broken sites gets a few per run
+		if archived_per_server.get(site.server, 0) >= BROKEN_STANDBY_SITES_PER_SERVER:
+			continue
+		try:
+			archive_standby_site(site.name, reason="Broken standby site", force=True)
+			frappe.db.commit()
+			archived_per_server[site.server] = archived_per_server.get(site.server, 0) + 1
+		except Exception as e:
+			log_error(
+				"Archive Standby Site Error",
+				data=e,
+				reference_doctype="Site",
+				reference_name=site.name,
+			)
+			frappe.db.rollback()
+
+
+def archive_standby_site(site: str, reason: str = "Product Trial pooling disabled", force: bool = False):
 	site_doc = frappe.get_doc("Site", site, for_update=True)
 	if not site_doc.is_standby or site_doc.status == "Archived":
 		return
 
-	site_doc.archive(reason="Product Trial pooling disabled", create_offsite_backup=False)
+	# A standby site has no user data, so it needs no backup (one fails on a broken site anyway)
+	site_doc.archive(reason=reason, force=force, create_offsite_backup=False)
 
 
 def send_verification_mail_for_login(email: str, product: str, code: str):
@@ -701,27 +750,6 @@ def send_verification_mail_for_login(email: str, product: str, code: str):
 		now=True,
 		inline_images=inline_images,
 	)
-
-
-def sync_product_site_users():
-	"""Fetch and sync users from product sites, so that they can be used for login to the site from FC."""
-
-	product_groups = frappe.db.get_all(
-		"Product Trial", {"published": 1}, ["release_group"], pluck="release_group"
-	)
-	product_benches = frappe.get_all(
-		"Bench", {"group": ("in", product_groups), "status": "Active"}, pluck="name"
-	)
-	for bench_name in product_benches:
-		frappe.enqueue_doc(
-			"Bench",
-			bench_name,
-			"sync_product_site_users",
-			queue="sync",
-			job_id=f"sync_product_site_users||{bench_name}",
-			deduplicate=True,
-			enqueue_after_commit=True,
-		)
 
 
 def send_suspend_mail(site_name: str, product_name: str) -> None:

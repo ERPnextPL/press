@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 import frappe
 
 from press.press.doctype.press_job.press_job import PressJob
+from press.press.doctype.server.server import SHARED_SERVER_DOCKER_VOLUME_SIZE
 from press.workflow_engine.doctype.press_workflow.decorators import flow, task
 
 if TYPE_CHECKING:
@@ -30,6 +31,7 @@ class CreateServerJob(PressJob):
 
 		if self.server_doc.provider == "Hetzner" and self.virtual_machine:
 			self.create_and_mount_volumes_hetzner()
+			self.mount_docker_volume_hetzner()
 			self.configure_apps_for_mounts_hetzner()
 
 		self.update_tls_certificate()
@@ -50,6 +52,13 @@ class CreateServerJob(PressJob):
 		# wazuh, ...) - they'd still be running when the reboot lands
 		self.set_docker_mtu_hetzner()
 
+		# Before set_additional_config, so provisioning waits for rclone instead of
+		# racing the apt plays that step enqueues
+		self.enable_backup_streaming()
+
+		# Before set_additional_config, so the agent stop does not race the plays that step enqueues
+		self.setup_agent_volume()
+
 		self.set_additional_config()
 
 		if self.is_fs_server:
@@ -60,6 +69,13 @@ class CreateServerJob(PressJob):
 		return self.server_type == "Database Server" and self.arguments_dict.get(
 			"setup_db_replication", False
 		)
+
+	@property
+	def is_virtual_machine_terminated(self) -> bool:
+		# Read fresh: provisioning terminates the machine after this job loaded it
+		if not self.virtual_machine:
+			return False
+		return frappe.db.get_value("Virtual Machine", self.virtual_machine, "status") == "Terminated"
 
 	@property
 	def is_fs_server(self):
@@ -123,14 +139,14 @@ class CreateServerJob(PressJob):
 			return
 
 		max_retries = self.arguments_dict.get("max_volume_creation_retries", 6)
-		if self.kv.get("volume_creation_attempts", 0) >= max_retries:
+		if (self.kv.get("volume_creation_attempts") or 0) >= max_retries:
 			raise Exception(f"Failed to create volume from snapshot after {max_retries} retries")
 
 		is_created = self.virtual_machine_doc.create_data_disk_volume_from_snapshot()
 		if is_created:
 			return
 
-		self.kv.set("volume_creation_attempts", self.kv.get("volume_creation_attempts", 0) + 1)
+		self.kv.set("volume_creation_attempts", (self.kv.get("volume_creation_attempts") or 0) + 1)
 		self.defer_current_task()
 
 	@task
@@ -232,15 +248,33 @@ class CreateServerJob(PressJob):
 		server.save(ignore_version=True)
 		server.mount_volumes(now=True)
 
+	# After create_and_mount_volumes_hetzner: validate_mounts takes every volume while the mounts are empty
+	@task(queue="long", timeout=1200)
+	def mount_docker_volume_hetzner(self):
+		server = self.server_doc
+		if not getattr(server, "has_docker_volume", False):
+			return
+
+		if not server.docker_data_root:
+			volume_id = self.virtual_machine_doc.attach_temporary_volume_hetzner(
+				f"{self.virtual_machine}-docker", SHARED_SERVER_DOCKER_VOLUME_SIZE
+			)
+			server.reload()
+			server.add_docker_mount(volume_id)
+
+		self.virtual_machine_doc.sync()
+		server.mount_docker_volume()
+
 	@task(queue="long", timeout=1200)
 	def configure_apps_for_mounts_hetzner(self):
 		server = self.server_doc
-		if server.provider != "Hetzner" or not getattr(server, "has_data_volume", False):
+		if server.provider != "Hetzner":
 			return
 
-		if server.doctype == "Server":
-			server.setup_docker(now=True)
-		elif server.doctype == "Database Server":
+		if server.doctype == "Server" and (server.has_data_volume or server.docker_data_root):
+			# Without data-root, Docker on a shared server stays on the data volume
+			server.setup_docker(now=True, throw_on_failure=bool(server.docker_data_root))
+		elif server.doctype == "Database Server" and server.has_data_volume:
 			server.set_mariadb_mount_dependency(now=True)
 
 	@task(queue="long", timeout=1200)
@@ -260,7 +294,7 @@ class CreateServerJob(PressJob):
 	def update_agent(self):
 		self.server_doc._update_agent_ansible(throw_on_failure=True)
 
-	@task(queue="long", timeout=1800)
+	@task(queue="long", timeout=3600)
 	def upgrade_mariadb(self):
 		if self.server_type == "Database Server":
 			play = self.server_doc._upgrade_mariadb()
@@ -271,7 +305,7 @@ class CreateServerJob(PressJob):
 			database_server: DatabaseServer = frappe.get_doc(
 				"Database Server", self.server_doc.database_server
 			)
-			database_server._upgrade_mariadb()
+			database_server._upgrade_mariadb(throw_on_failure=True)
 
 	@task(queue="long", timeout=1200)
 	def prepare_mariadb_replica(self):
@@ -293,6 +327,21 @@ class CreateServerJob(PressJob):
 			return
 
 		self.server_doc.start_replication()
+
+	@task(queue="long", timeout=1200)
+	def enable_backup_streaming(self):
+		if self.server_type != "Server":
+			return
+
+		self.server_doc.enable_backup_streaming()
+
+	# Agent workers get up to 1500 seconds (stopwaitsecs) to finish their running jobs
+	@task(queue="long", timeout=3600)
+	def setup_agent_volume(self):
+		if self.server_type != "Server" or self.server_doc.has_data_volume:
+			return
+
+		self.server_doc._setup_agent_volume()
 
 	@task
 	def set_additional_config(self):
@@ -352,6 +401,9 @@ class CreateServerJob(PressJob):
 	def on_press_job_failure(self, _):
 		if self.server_type not in ["Server", "Database Server"]:
 			return
+
+		if self.is_virtual_machine_terminated:
+			self.server_doc.mark_provisioning_failed()
 
 		# Mark Server Snapshot Recovery as failed if the server provisioning was for recovery
 		if self.server_doc.is_for_recovery:

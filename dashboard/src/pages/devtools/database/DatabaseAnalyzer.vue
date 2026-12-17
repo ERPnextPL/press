@@ -13,6 +13,7 @@
 				/>
 			</div>
 			<div class="flex flex-row gap-2">
+				<DevToolsAccessButton document-type="Site" :document-name="site" />
 				<LinkControl
 					class="cursor-pointer"
 					:options="{
@@ -20,6 +21,7 @@
 						filters: {
 							status: ['in', ['Active', 'Suspended', 'Broken', 'Inactive']],
 						},
+						devToolsLock: true,
 					}"
 					placeholder="Select a site"
 					v-model="site"
@@ -30,7 +32,9 @@
 					iconLeft="refresh-ccw"
 					@click="refreshDatabaseUsage"
 					:loading="
-						site && (refreshingDatabaseUsage || !isRequiredInformationReceived)
+						site &&
+						(refreshingDatabaseUsage ||
+							(!isRequiredInformationReceived && !$resources.tableSchemas.error))
 					"
 					>Refresh</Button
 				>
@@ -139,7 +143,7 @@
 				</div>
 				<!-- Message -->
 				<AlertBanner
-					title="Do you want to cleanup the reclaimable space ?"
+					title="Do you want to cleanup the reclaimable space?"
 					type="info"
 					:showIcon="false"
 					class="my-3"
@@ -266,6 +270,7 @@
 										tab.label === 'Full Table Scan Queries') &&
 									!isPerformanceSchemaEnabled
 								"
+								:isDedicatedServer="isDedicatedServer"
 							/>
 							<ResultTable
 								v-else
@@ -302,6 +307,7 @@
 										tab.label === 'Suggested Indexes') &&
 									!isPerformanceSchemaEnabled
 								"
+								:isDedicatedServer="isDedicatedServer"
 							/>
 							<div v-else-if="tab.label === 'Suggested Indexes'">
 								<div
@@ -387,6 +393,12 @@
 			Select a site to get started
 		</div>
 		<div
+			v-else-if="$resources.tableSchemas.error"
+			class="flex h-full min-h-[80vh] w-full items-center justify-center"
+		>
+			<ErrorMessage :message="$resources.tableSchemas.error" />
+		</div>
+		<div
 			class="flex h-full min-h-[80vh] w-full items-center justify-center gap-2 text-ink-gray-7"
 			v-else
 		>
@@ -396,8 +408,9 @@
 </template>
 <script>
 import Header from '../../../components/Header.vue';
-import { Tabs, Breadcrumbs, Switch } from 'frappe-ui';
+import { Tabs, Breadcrumbs, Switch, ErrorMessage } from 'frappe-ui';
 import LinkControl from '../../../components/LinkControl.vue';
+import DevToolsAccessButton from '../../../components/devtools/DevToolsAccessButton.vue';
 import ObjectList from '../../../components/ObjectList.vue';
 import { h, markRaw } from 'vue';
 import { toast } from 'vue-sonner';
@@ -427,6 +440,8 @@ export default {
 		DatabaseProcessKillButton,
 		DatabasePerformanceSchemaDisabledNotice,
 		Switch,
+		ErrorMessage,
+		DevToolsAccessButton,
 	},
 	data() {
 		return {
@@ -780,6 +795,9 @@ export default {
 				),
 			};
 		},
+		isDedicatedServer() {
+			return Boolean(this.site_info?.is_dedicated_server);
+		},
 		isPerformanceSchemaEnabled() {
 			const result = this.$resources.databasePerformanceReport?.data?.message;
 			if (!result) return false;
@@ -965,8 +983,8 @@ export default {
 			confirmDialog({
 				title: 'Optimize Database Tables',
 				message: tableName
-					? `Do you want to optimize the table <strong>${tableName}</strong> to reclaim space ?<br>`
-					: `Frappe Cloud will find tables where reclaimable space exceeds 100 MB or 20% of the table size.<br>Are you sure you want to optimize the database tables ?<br>`,
+					? `Do you want to optimize the table <strong>${tableName}</strong> to reclaim space?<br>`
+					: `Frappe Cloud will find tables where reclaimable space exceeds 100 MB or 20% of the table size.<br>Are you sure you want to optimize the database tables?<br>`,
 				primaryAction: {
 					label: 'Optimize',
 					variant: 'solid',

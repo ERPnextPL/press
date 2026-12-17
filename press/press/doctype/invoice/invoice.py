@@ -6,16 +6,22 @@ from __future__ import annotations
 import typing
 
 import frappe
+import razorpay
+import stripe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, flt, getdate
+from frappe.utils import flt, getdate, now
 from frappe.utils.data import fmt_money
 
+from press.access.staff_roles import needs_staff_role
 from press.api.billing import get_stripe
 from press.api.client import dashboard_whitelist
+from press.guards import role_guard
 from press.press.doctype.auto_scale_record.auto_scale_record import calculate_secondary_server_price
 from press.press.doctype.communication_info.communication_info import get_communication_info
-from press.utils import log_error
+from press.press.doctype.invoice_item.invoice_item import get_item_description
+from press.press.doctype.payment_due_extension.payment_due_extension import settle_payment_due_extension
+from press.utils import get_current_team, log_error
 from press.utils.billing import (
 	convert_stripe_money,
 	get_frappe_io_connection,
@@ -29,6 +35,8 @@ from press.utils.telemetry import capture_pulse
 
 if typing.TYPE_CHECKING:
 	from press.press.doctype.usage_record.usage_record import UsageRecord
+
+PARTNER_DISCOUNT_NOTE = "New Partner Discount"
 
 
 class Invoice(Document):
@@ -147,6 +155,7 @@ class Invoice(Document):
 		partner_customer = filters.get("partner_customer")
 		if partner_customer:
 			team_name = filters.get("team")
+			validate_partner_customer(team_name)
 			due_date = filters.get("due_date")
 			filters.pop("partner_customer")
 			query = (
@@ -218,11 +227,11 @@ class Invoice(Document):
 			item.plan = f"Audit Log Storage {currency_symbol}{s3_plan}/GB"
 
 	@dashboard_whitelist()
+	@role_guard.api("billing")
 	def stripe_payment_url(self):
 		if not self.stripe_invoice_id:
-			return
-		frappe.response.location = self.get_stripe_payment_url()
-		frappe.response.type = "redirect"
+			return None
+		return self.get_stripe_payment_url()
 
 	def get_stripe_payment_url(self):
 		stripe_link_expired = (
@@ -257,11 +266,29 @@ class Invoice(Document):
 			if partner_level == "Entry" and certificates < 2:
 				discount_percent = 0
 
-			for item in self.items:
-				if item.document_type in ("Site", "Server", "Database Server", "Cluster"):
-					item.discount_percentage = discount_percent
+			for item in self.partner_discountable_items():
+				item.discount_percentage = discount_percent
 
-			self.discount_note = "New Partner Discount"
+			self.discount_note = PARTNER_DISCOUNT_NOTE
+		else:
+			self.remove_partner_discounts()
+
+	def partner_discountable_items(self):
+		return [
+			item
+			for item in self.items
+			if item.document_type in ("Site", "Server", "Database Server", "Cluster")
+		]
+
+	def remove_partner_discounts(self):
+		"""Drop the partner discount once the team is no longer an active partner.
+		Only Draft invoices change, so an invoice already sent to the customer keeps its amount."""
+		if self.status != "Draft" or self.discount_note != PARTNER_DISCOUNT_NOTE:
+			return
+
+		for item in self.partner_discountable_items():
+			item.discount_percentage = 0
+		self.discount_note = None
 
 	def validate(self):
 		self.validate_team()
@@ -278,10 +305,8 @@ class Invoice(Document):
 			)
 
 	def calculate_values(self):
-		if self.status == "Paid":
-			# don't recalculate once paid — recomputing amount_due from
-			# total - applied_credits would clobber it back to a nonzero
-			# balance for invoices paid directly via Stripe/Razorpay
+		if self.status == "Paid" and self.docstatus == 1:
+			# don't calculate if already invoice is paid and already submitted
 			return
 		self.calculate_total()
 		self.calculate_discounts()
@@ -289,6 +314,7 @@ class Invoice(Document):
 		self.apply_taxes_if_applicable()
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Billing Manager")
 	def finalize_invoice(self):  # noqa: C901
 		if self.type == "Prepaid Credits":
 			return
@@ -297,7 +323,9 @@ class Invoice(Document):
 
 		if self.total == 0:
 			self.status = "Empty"
+			self.truncate_period_end_if_finalized_early()
 			self.submit()
+			self.ensure_next_invoice_exists()
 			return
 
 		team = frappe.get_doc("Team", self.team)
@@ -312,10 +340,12 @@ class Invoice(Document):
 			stripe = get_stripe()
 			invoice = stripe.Invoice.retrieve(self.stripe_invoice_id)
 			if invoice.status == "paid":
-				self.mark_as_fully_paid()
+				self.status = "Paid"
 				self.update_transaction_details(invoice.charge)
+				self.truncate_period_end_if_finalized_early()
 				self.submit()
 				self.unsuspend_sites_if_applicable()
+				self.ensure_next_invoice_exists()
 				return
 
 		if self.razorpay_payment_id and self.status == "Invoice Created":
@@ -325,6 +355,7 @@ class Invoice(Document):
 
 		# set as unpaid by default
 		self.status = "Unpaid"
+		self.truncate_period_end_if_finalized_early()
 		self.update_item_descriptions()
 
 		if self.amount_due > 0:
@@ -372,22 +403,15 @@ class Invoice(Document):
 			self.submit()
 			self.unsuspend_sites_if_applicable()
 
+		self.ensure_next_invoice_exists()
+
 	def unsuspend_sites_if_applicable(self):
-		if (
-			frappe.db.count(
-				"Invoice",
-				{
-					"status": "Unpaid",
-					"team": self.team,
-					"type": "Subscription",
-					"docstatus": ("<", 2),
-				},
-			)
-			== 0
-		):
-			# unsuspend sites only if all invoices are paid
-			team = frappe.get_cached_doc("Team", self.team)
-			team.unsuspend_sites(f"Invoice {self.name} Payment Successful.")
+		team = frappe.get_cached_doc("Team", self.team)
+		if team.owes_subscription_invoices():
+			return
+		team.unsuspend_sites(f"Invoice {self.name} Payment Successful.")
+		# Also ends the team's running payment due extension as Paid
+		settle_payment_due_extension(self.team)
 
 	def calculate_total(self):
 		total = 0
@@ -416,12 +440,6 @@ class Invoice(Document):
 		if self.amount_due > 0 and self.amount_due < 0.1:
 			self.write_off_amount = self.amount_due
 			self.amount_due = 0
-
-	def mark_as_fully_paid(self):
-		# used when a payment gateway confirms full payment outside of applied credits.
-		self.status = "Paid"
-		self.amount_due = 0
-		self.amount_due_with_tax = 0
 
 	def on_submit(self):
 		self.create_invoice_on_frappeio()
@@ -494,26 +512,17 @@ class Invoice(Document):
 
 	def after_insert(self):
 		if self.get("amended_from"):
-			values = {
-				"modified": frappe.utils.now(),
-				"modified_by": frappe.session.user,
-				"new_invoice": self.name,
-				"old_invoice": self.amended_from,
-			}
-			# link usage records of old cancelled invoice to the new amended invoice
-			frappe.db.sql(
-				"""
-				UPDATE
-					`tabUsage Record`
-				SET
-					`invoice` = %(new_invoice)s,
-					`modified` = %(modified)s,
-					`modified_by` = %(modified_by)s
-				WHERE
-					`invoice` = %(old_invoice)s
-				""",
-				values=values,
-			)
+			self.relink_usage_records_from_amended_invoice()
+
+	def relink_usage_records_from_amended_invoice(self):
+		UsageRecord = frappe.qb.DocType("Usage Record")
+		(
+			frappe.qb.update(UsageRecord)
+			.set(UsageRecord.invoice, self.name)
+			.set(UsageRecord.modified, now())
+			.set(UsageRecord.modified_by, frappe.session.user)
+			.where(UsageRecord.invoice == self.amended_from)
+		).run()
 
 	def create_stripe_invoice(self):
 		if self.stripe_invoice_id:
@@ -591,14 +600,37 @@ class Invoice(Document):
 				{"team": self.team, "invoice": self.name, "amount": amount, "currency": self.currency},
 			)
 			return invoice
-		except Exception:
+		except Exception as e:
 			frappe.db.rollback()
 			self.reload()
+
+			if self.is_payment_method_detached_error(e):
+				self.switch_to_prepaid_credits_on_invalid_payment_method()
+				return None
 
 			# log the traceback as comment
 			msg = "<pre><code>" + frappe.get_traceback() + "</pre></code>"
 			self.add_comment("Comment", _("Stripe Invoice Creation Failed") + "<br><br>" + msg)
 			frappe.db.commit()
+			return None
+
+	def is_payment_method_detached_error(self, exception):
+		return isinstance(exception, stripe.error.InvalidRequestError) and (
+			"must be attached to the customer" in str(exception)
+		)
+
+	def switch_to_prepaid_credits_on_invalid_payment_method(self):
+		frappe.db.set_value("Team", self.team, "payment_mode", "Prepaid Credits")
+		frappe.db.set_value("Invoice", self.name, "payment_mode", "Prepaid Credits")
+		self.add_comment(
+			"Comment",
+			_("Switched payment mode to Prepaid Credits: the default card was not recognised by Stripe."),
+		)
+		frappe.db.commit()
+		self.reload()
+
+		team = frappe.get_cached_doc("Team", self.team)
+		team.send_email_for_invalid_payment_method(self)
 
 	def get_mandate_id(self, customer_id):
 		mandate_id = frappe.get_value(
@@ -632,7 +664,7 @@ class Invoice(Document):
 			client = get_razorpay_client()
 			payment = client.payment.fetch(self.razorpay_payment_id)
 			if payment.get("status") == "captured":
-				self.mark_as_fully_paid()
+				self.status = "Paid"
 				self.update_razorpay_transaction_details(payment)
 				self.submit()
 				self.unsuspend_sites_if_applicable()
@@ -728,9 +760,13 @@ class Invoice(Document):
 			)
 			self.reload()
 			return payment
-		except Exception:
+		except Exception as e:
 			frappe.db.rollback()
 			self.reload()
+
+			if self.is_razorpay_token_unconfirmed_error(e):
+				self.switch_to_prepaid_credits_on_cancelled_razorpay_token(mandate)
+				return None
 
 			# Log the traceback as comment
 			msg = "<pre><code>" + frappe.get_traceback() + "</pre></code>"
@@ -746,6 +782,34 @@ class Invoice(Document):
 				self, error_reason="PAYMENT_CREATION_FAILED"
 			)
 			frappe.db.commit()
+			return None
+
+	def is_razorpay_token_unconfirmed_error(self, exception):
+		return isinstance(exception, razorpay.errors.BadRequestError) and (
+			"Token is not confirmed for recurring payments" in str(exception)
+		)
+
+	def switch_to_prepaid_credits_on_cancelled_razorpay_token(self, mandate):
+		frappe.db.set_value("Team", self.team, "payment_mode", "Prepaid Credits")
+		frappe.db.set_value("Invoice", self.name, "payment_mode", "Prepaid Credits")
+		self.add_comment(
+			"Comment",
+			_(
+				"Switched payment mode to Prepaid Credits: the UPI Autopay token was not confirmed by Razorpay."
+			),
+		)
+		frappe.db.commit()
+		self.reload()
+
+		# payment_mode is already "Prepaid Credits", so this will not also send a "MANDATE_CANCELLED" email
+		frappe.get_doc("Razorpay Mandate", mandate.name).cancel(
+			"Token is not confirmed for recurring payments"
+		)
+
+		team = frappe.get_cached_doc("Team", self.team)
+		team.send_email_for_failed_upi_payment(
+			self, error_reason="TOKEN_NOT_CONFIRMED", upi_vpa=mandate.upi_vpa
+		)
 
 	def get_razorpay_payment_description(self):
 		start = getdate(self.period_start)
@@ -775,6 +839,7 @@ class Invoice(Document):
 		return f"Frappe Cloud Subscription ({period_string})"
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Billing Manager")
 	def finalize_stripe_invoice(self):
 		stripe = get_stripe()
 		try:
@@ -796,14 +861,19 @@ class Invoice(Document):
 			frappe.throw("Invoice with same Stripe payment intent exists", frappe.DuplicateEntryError)
 
 		if self.type == "Subscription" and self.period_start and self.period_end and self.is_new():
-			query = (
-				f"select `name` from `tabInvoice` where team = '{self.team}' and"
-				f" status = 'Draft' and ('{self.period_start}' between `period_start` and"
-				f" `period_end` or '{self.period_end}' between `period_start` and"
-				" `period_end`)"
+			# a non-cancelled invoice (Draft, Unpaid, Paid, ...) already owns this period -
+			# not just a Draft one, otherwise a finalized invoice's period could get a duplicate
+			intersecting_invoices = frappe.db.get_all(
+				"Invoice",
+				filters={
+					"team": self.team,
+					"type": "Subscription",
+					"docstatus": ("<", 2),
+					"period_start": ("<=", self.period_end),
+					"period_end": (">=", self.period_start),
+				},
+				pluck="name",
 			)
-
-			intersecting_invoices = [x[0] for x in frappe.db.sql(query, as_list=True)]
 
 			if intersecting_invoices:
 				frappe.throw(
@@ -841,24 +911,7 @@ class Invoice(Document):
 	def update_item_descriptions(self):
 		for item in self.items:
 			if not item.description:
-				how_many_days = f"{cint(item.quantity)} day{'s' if item.quantity > 1 else ''}"
-				if item.document_type == "Site" and item.plan:
-					site_name = item.document_name.split(".archived")[0]
-					plan = frappe.get_cached_value("Site Plan", item.plan, "plan_title")
-					item.description = f"{site_name} active for {how_many_days} on {plan} plan"
-				elif item.document_type in ["Server", "Database Server"]:
-					server_title = frappe.get_cached_value(item.document_type, item.document_name, "title")
-					if item.plan == "Add-on Storage plan":
-						item.description = f"{server_title} Storage Add-on for {how_many_days}"
-					else:
-						item.description = f"{server_title} active for {how_many_days}"
-				elif item.document_type == "Server Snapshot":
-					item.description = f"{item.document_name} stored for {how_many_days}"
-				elif item.document_type == "Marketplace App":
-					app_title = frappe.get_cached_value("Marketplace App", item.document_name, "title")
-					item.description = f"Marketplace app {app_title} active for {how_many_days}"
-				else:
-					item.description = "Prepaid Credits"
+				item.description = get_item_description(item)
 
 	def is_auto_scale_invoice_item(self, usage_record: UsageRecord) -> bool:
 		"""Check if this a secondary server usage record"""
@@ -1107,7 +1160,32 @@ class Invoice(Document):
 		if already_exists:
 			return None
 
-		return frappe.get_doc(doctype="Invoice", team=self.team, period_start=next_start).insert()
+		try:
+			return frappe.get_doc(
+				doctype="Invoice", team=self.team, period_start=next_start, type="Subscription"
+			).insert()
+		except frappe.DuplicateEntryError:
+			# another process created it between the exists check above and this insert
+			return None
+
+	def truncate_period_end_if_finalized_early(self):
+		# shrink period_end to today if finalized before the period ended (e.g. account
+		# closure), so a follow-up invoice can cover the rest without a period overlap
+		if self.type != "Subscription":
+			return
+		today = frappe.utils.getdate()
+		if getdate(self.period_end) > today:
+			self.period_end = today
+
+	def ensure_next_invoice_exists(self):
+		# guarantees a Draft invoice for any not-yet-billed date, whether this invoice
+		# finalized on time or early (account closure, deletion, manual finalize)
+		if self.type != "Subscription":
+			return
+		try:
+			self.create_next()
+		except Exception:
+			log_error("Failed to create follow-up invoice after finalize", invoice=self.name)
 
 	def get_pdf(self):
 		print_format = self.meta.default_print_format
@@ -1116,6 +1194,7 @@ class Invoice(Document):
 		)
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Billing Manager")
 	def create_invoice_on_frappeio(self):  # noqa: C901
 		if self.flags.skip_frappe_invoice:
 			return None
@@ -1326,6 +1405,7 @@ class Invoice(Document):
 			frappe.log_error(str(e), "Error fetching Sales Invoice PDF on external site")
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Billing Manager")
 	def refund(self, reason):
 		stripe = get_stripe()
 		charge = None
@@ -1351,6 +1431,7 @@ class Invoice(Document):
 		self.add_comment(text=f"Refund reason: {reason}")
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Billing Manager")
 	def change_stripe_invoice_status(self, status):
 		stripe = get_stripe()
 		try:
@@ -1367,6 +1448,7 @@ class Invoice(Document):
 			raise
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Billing Manager")
 	def refresh_stripe_payment_link(self):
 		stripe = get_stripe()
 		try:
@@ -1387,27 +1469,41 @@ class Invoice(Document):
 		return stripe.Invoice.retrieve(self.stripe_invoice_id)
 
 
-def finalize_draft_invoices():
-	"""
-	- Runs every hour
-	- Processes 500 invoices at a time
-	- Finalizes the invoices whose
-	- period ends today and time is 6PM or later
-	- period has ended before
-	"""
+def validate_partner_customer(customer: str | None):
+	"""Throw unless the current team is the partner of the customer team."""
+	partner = get_current_team(get_doc=True)
+	is_customer = (
+		customer
+		and partner.erpnext_partner
+		and partner.partner_email
+		and frappe.db.exists(
+			"Team", {"name": customer, "erpnext_partner": 0, "partner_email": partner.partner_email}
+		)
+	)
+	if not is_customer:
+		frappe.throw(_("You can only view invoices of your own customers."), frappe.PermissionError)
 
-	today = frappe.utils.today()
+
+def finalize_monthly_draft_invoices():
+	"""Enqueue finalize_draft_invoices to run in the background. This is called from a scheduler event."""
+	frappe.enqueue(finalize_draft_invoices, queue="long", timeout=1800)
+
+
+def finalize_draft_invoices():
+	"""Runs hourly, 500 at a time. Finalizes only the previous month's Draft invoices,
+	keeps the current month's invoice open for new usage."""
+
+	previous_month_end = frappe.utils.get_last_day(frappe.utils.add_months(frappe.utils.today(), -1))
 	# only finalize for enabled teams
 	# since 'limit' returns the same set of invoices for disabled teams which are ignored
 	enabled_teams = frappe.get_all("Team", {"enabled": 1}, pluck="name")
 
-	# get draft invoices whose period has ended or ends today
 	invoices = frappe.db.get_all(
 		"Invoice",
 		filters={
 			"status": "Draft",
 			"type": "Subscription",
-			"period_end": ("<=", today),
+			"period_end": previous_month_end,
 			"team": ("in", enabled_teams),
 		},
 		pluck="name",
@@ -1415,14 +1511,42 @@ def finalize_draft_invoices():
 		order_by="total desc",
 	)
 
-	current_time = frappe.utils.get_datetime().time()
-	today = frappe.utils.getdate()
 	for name in invoices:
+		finalize_draft_invoice(name)
+
+
+def create_invoices_for_next_month():
+	"""Runs hourly, 500 at a time. On the last day of the month, creates next month's
+	Draft invoice for every enabled team before usage records for it start coming in."""
+
+	today = frappe.utils.getdate(frappe.utils.today())
+	if today != frappe.utils.get_last_day(today):
+		return
+
+	enabled_teams = frappe.get_all("Team", {"enabled": 1}, pluck="name")
+	invoices = frappe.db.get_all(
+		"Invoice",
+		filters={
+			"type": "Subscription",
+			"period_end": today,
+			"docstatus": ("<", 2),
+			"team": ("in", enabled_teams),
+		},
+		pluck="name",
+		limit=500,
+	)
+
+	for name in invoices:
+		if has_job_timeout_exceeded():
+			return
 		invoice = frappe.get_doc("Invoice", name)
-		# don't finalize if invoice ends today and time is before 6 PM
-		if invoice.period_end == today and current_time.hour < 18:
-			continue
-		finalize_draft_invoice(invoice)
+		try:
+			invoice.create_next()
+		except Exception:
+			frappe.db.rollback()
+			log_error("Invoice creation for next month failed", invoice=invoice.name)
+		finally:
+			frappe.db.commit()
 
 
 def finalize_unpaid_prepaid_credit_invoices():
@@ -1480,8 +1604,8 @@ def finalize_razorpay_mandate_invoices():
 
 			if payment_status == "captured":
 				invoice = frappe.get_doc("Invoice", inv.name)
+				invoice.status = "Paid"
 				invoice.amount_paid = invoice.amount_due_with_tax
-				invoice.mark_as_fully_paid()
 				invoice.payment_date = frappe.utils.today()
 				invoice.update_razorpay_transaction_details(payment)
 				invoice.save(ignore_permissions=True)
@@ -1525,12 +1649,6 @@ def finalize_draft_invoice(invoice):
 		invoice.add_comment(text="Finalize Invoice Failed" + "<br><br>" + msg)
 	finally:
 		frappe.db.commit()  # For the comment
-
-	try:
-		invoice.create_next()
-	except Exception:
-		frappe.db.rollback()
-		log_error("Invoice creation for next month failed", invoice=invoice.name)
 
 
 def calculate_gst(amount):

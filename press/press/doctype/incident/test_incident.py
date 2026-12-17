@@ -5,18 +5,20 @@ from __future__ import annotations
 import math
 import typing
 import zoneinfo
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 import frappe
 import frappe.utils
+import requests
 from frappe.tests.utils import FrappeTestCase
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from prometheus_api_client import PrometheusConnect
 from twilio.base.exceptions import TwilioRestException
 
+from press.agent import Agent
 from press.incident_management.doctype.incident_investigator.test_incident_investigator import (
 	get_mock_prometheus_client,
 	make_custom_query_range_side_effect,
@@ -30,6 +32,7 @@ from press.press.doctype.alertmanager_webhook_log.alertmanager_webhook_log impor
 from press.press.doctype.alertmanager_webhook_log.test_alertmanager_webhook_log import (
 	create_test_alertmanager_webhook_log,
 )
+from press.press.doctype.database_server.database_server import DatabaseServer
 from press.press.doctype.incident.incident import (
 	CALL_REPEAT_INTERVAL_NIGHT,
 	CALL_THRESHOLD_SECONDS_NIGHT,
@@ -47,7 +50,6 @@ from press.press.doctype.prometheus_alert_rule.test_prometheus_alert_rule import
 )
 from press.press.doctype.site.test_site import create_test_site
 from press.press.doctype.team.test_team import create_test_press_admin_team
-from press.press.doctype.telegram_message.telegram_message import TelegramMessage
 from press.utils.test import foreground_enqueue_doc
 
 if typing.TYPE_CHECKING:
@@ -138,7 +140,6 @@ def get_total_firing_and_resolved_for_resolved_incident(draw) -> tuple[int, int,
 	"press.press.doctype.alertmanager_webhook_log.alertmanager_webhook_log.enqueue_doc",
 	new=foreground_enqueue_doc,
 )
-@patch.object(AlertmanagerWebhookLog, "send_telegram_notification", new=Mock())
 @patch.object(AlertmanagerWebhookLog, "react", new=Mock())
 @patch("press.press.doctype.incident.incident.frappe.db.commit", new=Mock())
 @patch.object(AgentJob, "enqueue_http_request", new=Mock())
@@ -374,39 +375,49 @@ class TestIncident(FrappeTestCase):
 		incident.reload()
 		self.assertEqual(incident.status, "Auto-Resolved")
 
-	@given(get_total_and_firing_for_ongoing_incident())
-	@settings(max_examples=20, deadline=timedelta(seconds=5))
-	def test_is_enough_firing_is_true_for_ongoing_incident(self, total_firing):
+	def test_is_enough_firing_is_true_for_ongoing_incident(self):
+		# One alert for all examples: only the patched instance counts vary
 		alert = create_test_alertmanager_webhook_log()
-		total, firing = total_firing
-		firing_instances = [0] * firing
-		with (
-			patch.object(AlertmanagerWebhookLog, "total_instances", new=total),
-			patch.object(
-				AlertmanagerWebhookLog,
-				"past_alert_instances",
-				new=lambda x, y: firing_instances,
-			),
-		):
-			self.assertTrue(alert.is_enough_firing)
 
-	@given(get_total_firing_and_resolved_for_resolved_incident())
-	@settings(max_examples=20, deadline=timedelta(seconds=5))
-	def test_is_enough_firing_is_false_for_resolved_incident(self, total_firing_resolved):
+		@given(get_total_and_firing_for_ongoing_incident())
+		@settings(max_examples=20, deadline=timedelta(seconds=5))
+		def check(total_firing):
+			total, firing = total_firing
+			firing_instances = [0] * firing
+			with (
+				patch.object(AlertmanagerWebhookLog, "total_instances", new=total),
+				patch.object(
+					AlertmanagerWebhookLog,
+					"past_alert_instances",
+					new=lambda x, y: firing_instances,
+				),
+			):
+				self.assertTrue(alert.is_enough_firing)
+
+		check()
+
+	def test_is_enough_firing_is_false_for_resolved_incident(self):
+		# One alert for all examples: only the patched instance counts vary
 		alert = create_test_alertmanager_webhook_log(status="resolved")
-		total, firing, resolved = total_firing_resolved
-		firing_instances = set(range(firing))
-		resolved_instances = set(range(resolved))
 
-		with (
-			patch.object(AlertmanagerWebhookLog, "total_instances", new=total),
-			patch.object(
-				AlertmanagerWebhookLog,
-				"past_alert_instances",
-				side_effect=[firing_instances, resolved_instances],
-			),
-		):
-			self.assertFalse(alert.is_enough_firing)
+		@given(get_total_firing_and_resolved_for_resolved_incident())
+		@settings(max_examples=20, deadline=timedelta(seconds=5))
+		def check(total_firing_resolved):
+			total, firing, resolved = total_firing_resolved
+			firing_instances = set(range(firing))
+			resolved_instances = set(range(resolved))
+
+			with (
+				patch.object(AlertmanagerWebhookLog, "total_instances", new=total),
+				patch.object(
+					AlertmanagerWebhookLog,
+					"past_alert_instances",
+					side_effect=[firing_instances, resolved_instances],
+				),
+			):
+				self.assertFalse(alert.is_enough_firing)
+
+		check()
 
 	def test_incident_does_not_resolve_when_other_alerts_are_still_firing_but_does_when_less_than_required_sites_are_down(
 		self,
@@ -545,7 +556,7 @@ class TestIncident(FrappeTestCase):
 		investigator.db_set("status", "Completed")
 
 		self.assertEqual(
-			len(investigator.action_steps), 6
+			len(investigator.action_steps), 7
 		)  # Since `execute_incident_action` is not enabled we won't add pattern detector step
 		resolve_incidents()
 
@@ -553,12 +564,64 @@ class TestIncident(FrappeTestCase):
 		investigator.reload()  # datetime conversion
 		investigator.db_set(
 			"modified",
-			investigator.modified - timedelta(minutes=get_wait_time_post_investigator_actions()),
+			investigator.modified - timedelta(seconds=get_wait_time_post_investigator_actions()),
 			update_modified=False,
 		)
 
 		resolve_incidents()
 		mock_calls_create.assert_called_once()  # Now calls should happen since investigation actions have had enough time to show results
+
+	@patch.object(PrometheusConnect, "get_current_metric_value", mock_disk_usage(is_high=False))
+	@patch.object(PrometheusConnect, "custom_query_range", make_custom_query_range_side_effect(is_high=True))
+	@patch.object(PrometheusConnect, "get_metric_range_data", mock_system_load(is_high=True))
+	@patch(
+		"press.incident_management.doctype.incident_investigator.incident_investigator.get_prometheus_client",
+		get_mock_prometheus_client,
+	)
+	@patch(
+		"press.press.doctype.incident.test_incident.MockTwilioCallList.create",
+		wraps=MockTwilioCallList("completed").create,
+	)
+	@patch(
+		"press.incident_management.doctype.incident_investigator.incident_investigator.frappe.enqueue_doc",
+		foreground_enqueue_doc,
+	)
+	def test_humans_are_called_without_the_post_action_wait_when_mariadb_did_not_come_back(
+		self, mock_calls_create
+	):
+		create_test_alertmanager_webhook_log()
+		incident = frappe.get_last_doc("Incident")
+		investigator: IncidentInvestigator = frappe.get_last_doc("Incident Investigator")
+
+		incident.db_set("status", "Acknowledged")
+		incident.reload()  # datetime conversion
+		incident.db_set(
+			"modified",
+			incident.modified - timedelta(seconds=CALL_REPEAT_INTERVAL_NIGHT + 10),
+			update_modified=False,
+		)
+		investigator.db_set("status", "Completed")  # modified is now, so the post-action wait is not over
+		wait_step = next(s for s in investigator.action_steps if s.method_name == "wait_for_database")
+		wait_step.db_set("status", "Failure")
+
+		resolve_incidents()
+		mock_calls_create.assert_called_once()
+
+	def test_wait_time_post_investigator_actions_uses_the_night_value_at_night(self):
+		frappe.db.set_single_value("Incident Settings", "wait_time_post_investigator_actions", 300)
+		frappe.db.set_single_value("Incident Settings", "wait_time_post_investigator_actions_night", 900)
+
+		with patch("frappe.utils.now_datetime", return_value=datetime(2026, 11, 2, 12, 0)):
+			self.assertEqual(get_wait_time_post_investigator_actions(), 300)
+		with patch("frappe.utils.now_datetime", return_value=datetime(2026, 11, 2, 2, 0)):
+			self.assertEqual(get_wait_time_post_investigator_actions(), 900)
+
+	def test_wait_time_post_investigator_actions_at_night_falls_back_to_the_day_value(self):
+		frappe.db.set_single_value("Incident Settings", "wait_time_post_investigator_actions", 300)
+		frappe.db.set_single_value("Incident Settings", "wait_time_post_investigator_actions_night", 0)
+
+		with patch("frappe.utils.now_datetime", return_value=datetime(2026, 11, 2, 2, 0)):
+			self.assertEqual(get_wait_time_post_investigator_actions(), 300)
 
 	def test_repeat_call_calls_acknowledging_person_first(self):
 		create_test_alertmanager_webhook_log(
@@ -726,9 +789,8 @@ class TestIncident(FrappeTestCase):
 
 		self.assertEqual(len(humans), 2)  # fallback to all default users
 
-	@patch.object(TelegramMessage, "enqueue")
-	def test_telegram_message_is_sent_when_unable_to_reach_twilio(self, mock_telegram_send):
-		print(mock_telegram_send)
+	@patch("press.press.doctype.incident.incident.send_raven_message")
+	def test_raven_message_is_sent_when_unable_to_reach_twilio(self, mock_send_raven_message):
 		create_test_alertmanager_webhook_log()
 		incident = frappe.get_last_doc("Incident")
 		with (
@@ -736,7 +798,7 @@ class TestIncident(FrappeTestCase):
 			suppress(TwilioRestException),
 		):
 			incident.call_humans()
-		mock_telegram_send.assert_called_once()
+		mock_send_raven_message.assert_called_once()
 
 	@patch(
 		"press.press.doctype.incident.test_incident.MockTwilioCallList.create",
@@ -797,3 +859,365 @@ class TestIncident(FrappeTestCase):
 			incident.resource, frappe.get_value("Server", incident.server, "database_server")
 		)  # database is checked first because history
 		self.assertEqual(incident.resource_type, "Database Server")
+
+	def sample_site_returns_500(self, down_site: str) -> ExitStack:
+		stack = ExitStack()
+		stack.enter_context(patch.object(Incident, "sites_down", new=[down_site]))
+		stack.enter_context(
+			patch(
+				"press.press.doctype.incident.incident.requests.get",
+				return_value=Mock(status_code=500, reason="Internal Server Error"),
+			)
+		)
+		stack.enter_context(patch.object(DatabaseServer, "is_disk_full", return_value=False))
+		stack.enter_context(
+			patch.object(Incident, "take_grafana_screenshots", lambda self: self.add_description("<img>"))
+		)
+		return stack
+
+	def test_500_from_sample_site_puts_web_error_log_of_its_bench_in_description_before_screenshots(self):
+		site = create_test_site()
+		create_test_alertmanager_webhook_log(site=site)
+		incident: Incident = frappe.get_last_doc("Incident")
+		incident.description = ""
+		error = "ModuleNotFoundError: No module named 'missing_app' <frozen importlib>"
+		with (
+			self.sample_site_returns_500(site.name),
+			patch.object(Agent, "raw_request", return_value={"web.error.log": error}) as raw_request,
+		):
+			incident.diagnose_sites_down()
+		self.assertIn("lines=100", raw_request.call_args.args[1])
+		self.assertIn(f"web.error.log for bench {site.bench}", incident.description)
+		self.assertIn("&lt;frozen importlib&gt;", incident.description)
+		self.assertLess(incident.description.index("missing_app"), incident.description.index("<img>"))
+
+	def test_500_on_a_down_bench_puts_its_web_error_log_in_description_only_once(self):
+		site = create_test_site()
+		create_test_alertmanager_webhook_log(site=site)
+		incident: Incident = frappe.get_last_doc("Incident")
+		with (
+			self.sample_site_returns_500(site.name),
+			patch.object(Incident, "down_bench", new=site.bench),
+			patch.object(Agent, "raw_request", return_value={"web.error.log": "Traceback"}) as raw_request,
+		):
+			incident.diagnose_sites_down()
+		self.assertEqual(raw_request.call_count, 1)
+		self.assertEqual(incident.description.count(f"web.error.log for bench {site.bench}"), 1)
+
+	def test_web_error_log_timeout_does_not_block_agent_requests_to_the_server(self):
+		site = create_test_site()
+		create_test_alertmanager_webhook_log(site=site)
+		incident: Incident = frappe.get_last_doc("Incident")
+		with (
+			self.sample_site_returns_500(site.name),
+			patch("press.agent.requests.request", side_effect=requests.Timeout("read timed out")) as request,
+		):
+			incident.diagnose_sites_down()
+		request.assert_called_once()
+		self.assertIn("Error fetching web.error.log: read timed out", incident.description)
+		self.assertFalse(frappe.db.exists("Agent Request Failure", {"server": site.server}))
+
+	def test_500_from_site_without_a_record_still_confirms_incident_with_fetch_error_in_description(self):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		with self.sample_site_returns_500("no-such-site.frappe.cloud"):
+			incident.confirm()
+		incident.reload()
+		self.assertEqual(incident.status, "Confirmed")
+		self.assertIn("Error fetching web.error.log", incident.description)
+		self.assertIn("<img>", incident.description)
+
+	def get_incident_logs(self, incident: Incident, reason: str) -> list[str]:
+		return frappe.get_all(
+			"Server Activity",
+			{
+				"action": "Incident",
+				"reason": reason,
+				"document_name": ("in", [incident.server, incident.database_server]),
+			},
+			pluck="name",
+		)
+
+	def test_confirmation_of_incident_is_logged_on_server(self):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+
+		incident.status = "Confirmed"
+		incident.save()
+
+		self.assertEqual(len(self.get_incident_logs(incident, "Sites Down reported")), 1)
+
+	@patch(
+		"press.press.doctype.incident.test_incident.MockTwilioCallList.create",
+		wraps=MockTwilioCallList("busy").create,
+	)  # nobody picks up, so the incident stays Confirmed and humans are called on every run
+	def test_repeated_scheduler_runs_do_not_log_the_same_incident_again(self, mock_calls_create):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		investigator = frappe.get_last_doc("Incident Investigator")
+		investigator.db_set("status", "Completed")
+
+		incident.status = "Confirmed"
+		incident.save()
+		incident.db_set(
+			"creation",
+			incident.creation
+			- timedelta(seconds=CONFIRMATION_THRESHOLD_SECONDS_NIGHT + CALL_THRESHOLD_SECONDS_NIGHT + 10),
+		)  # time to call for help; humans get called on every run from now on
+
+		resolve_incidents()
+		resolve_incidents()
+
+		incident.reload()
+		self.assertEqual(incident.status, "Confirmed")
+		self.assertEqual(len(self.get_incident_logs(incident, "Sites Down reported")), 1)
+
+	def test_resolution_of_confirmed_incident_is_logged_on_server_once(self):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+
+		incident.status = "Confirmed"
+		incident.save()
+		incident.resolve()
+
+		self.assertEqual(incident.status, "Resolved")
+		self.assertEqual(len(self.get_incident_logs(incident, "Sites Down resolved")), 1)
+
+	def test_reopened_incident_is_not_logged_on_server_again(self):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+
+		incident.status = "Confirmed"
+		incident.save()
+		incident.resolve()
+
+		incident.status = "Confirmed"  # reopened by hand because the sites went down again
+		incident.save()
+		incident.resolve()
+
+		self.assertEqual(len(self.get_incident_logs(incident, "Sites Down reported")), 1)
+		self.assertEqual(len(self.get_incident_logs(incident, "Sites Down resolved")), 1)
+
+	def test_incident_that_was_never_confirmed_is_not_logged_on_server(self):
+		site = create_test_site()
+		alert = create_test_prometheus_alert_rule()
+		create_test_alertmanager_webhook_log(site=site, alert=alert, status="firing")
+		incident: Incident = frappe.get_last_doc("Incident")
+
+		create_test_alertmanager_webhook_log(site=site, alert=alert, status="resolved")
+		resolve_incidents()
+
+		incident.reload()
+		self.assertEqual(incident.status, "Auto-Resolved")
+		self.assertEqual(self.get_incident_logs(incident, "Sites Down resolved"), [])
+		self.assertEqual(self.get_incident_logs(incident, "Sites Down reported"), [])
+
+	def test_ignoring_incident_without_a_reason_is_rejected(self):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+
+		with self.assertRaisesRegex(
+			frappe.ValidationError, "Please give a reason for ignoring this incident."
+		):
+			incident.ignore("   ")
+		self.assertFalse(frappe.db.get_value("Incident", incident.name, "ignored"))
+
+	def test_stop_ignoring_clears_ignore_and_comments_the_reason(self):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		incident.ignore("Customer stopped their own benches")
+
+		incident.stop_ignoring("Benches are running again but sites are still down")
+
+		ignored, ignore_reason = frappe.db.get_value("Incident", incident.name, ["ignored", "ignore_reason"])
+		self.assertFalse(ignored)
+		self.assertIsNone(ignore_reason)
+		self.assertTrue(
+			frappe.db.exists(
+				"Comment",
+				{
+					"reference_name": incident.name,
+					"content": "Stopped ignoring incident: Benches are running again but sites are still down",
+				},
+			)
+		)
+
+	def test_stop_ignoring_without_a_reason_is_rejected(self):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		incident.ignore("Customer stopped their own benches")
+
+		with self.assertRaisesRegex(
+			frappe.ValidationError, "Please give a reason for no longer ignoring this incident."
+		):
+			incident.stop_ignoring("  ")
+		self.assertTrue(frappe.db.get_value("Incident", incident.name, "ignored"))
+
+	def test_stop_ignoring_an_incident_that_is_not_ignored_is_rejected(self):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+
+		with self.assertRaisesRegex(frappe.ValidationError, "This incident is not being ignored."):
+			incident.stop_ignoring("Calls should resume")
+
+	def test_ignored_incident_keeps_new_incidents_from_opening_while_alert_fires(self):
+		site = create_test_site()
+		create_test_alertmanager_webhook_log(site=site)
+		incident: Incident = frappe.get_last_doc("Incident")
+		incident.ignore("Customer stopped their own benches")
+		incident_count = frappe.db.count("Incident")
+
+		create_test_alertmanager_webhook_log(site=site)
+		self.assertEqual(frappe.db.count("Incident"), incident_count)
+
+	@patch(
+		"press.press.doctype.incident.test_incident.MockTwilioCallList.create",
+		wraps=MockTwilioCallList("completed").create,
+	)
+	def test_ignored_incident_does_not_call_humans_even_when_calls_are_due(self, mock_calls_create):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		frappe.get_last_doc("Incident Investigator").db_set("status", "Completed")
+		incident.db_set("status", "Acknowledged")
+		incident.ignore("Customer stopped their own benches")
+		incident.reload()
+		incident.db_set(
+			"modified",
+			incident.modified - timedelta(seconds=CALL_REPEAT_INTERVAL_NIGHT + 10),
+			update_modified=False,
+		)
+
+		resolve_incidents()
+		incident.call_humans()  # a call that was queued before the incident was ignored
+		mock_calls_create.assert_not_called()
+
+	@patch(
+		"press.press.doctype.incident.test_incident.MockTwilioCallList.create",
+		wraps=MockTwilioCallList("completed").create,
+	)
+	def test_stop_ignoring_resumes_overdue_calls_without_waiting_again(self, mock_calls_create):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		frappe.get_last_doc("Incident Investigator").db_set("status", "Completed")
+		incident.db_set("status", "Acknowledged")
+		incident.ignore("Customer stopped their own benches")
+		incident.reload()
+		incident.db_set(
+			"modified",
+			incident.modified - timedelta(seconds=CALL_REPEAT_INTERVAL_NIGHT + 10),
+			update_modified=False,
+		)
+		resolve_incidents()
+		mock_calls_create.assert_not_called()
+
+		incident.creation = str(incident.creation)  # the Desk form sends dates as strings
+		incident.modified = str(incident.modified)
+		incident.stop_ignoring("Benches are running again but sites are still down")
+		mock_calls_create.assert_called_once()
+
+	@patch(
+		"press.press.doctype.incident.test_incident.MockTwilioCallList.create",
+		wraps=MockTwilioCallList("completed").create,
+	)
+	def test_disk_full_incident_does_not_call_humans(self, mock_calls_create):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		incident.db_set("subtype", "Disk full")
+
+		incident._call_humans()
+		mock_calls_create.assert_not_called()
+
+	@patch.object(Incident, "send_mail")
+	def test_disk_full_incident_does_not_mail_that_engineers_are_on_it(self, mock_send_mail: Mock):
+		frappe.db.set_single_value("Incident Settings", "email_alerts", 1)
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		incident.subtype = "Disk full"
+		mock_send_mail.reset_mock()  # the incident was announced when it opened
+
+		incident.status = "Confirmed"
+		incident.save()
+		mock_send_mail.assert_not_called()
+
+	@patch.object(Incident, "send_mail")
+	def test_ignored_incident_still_emails_customers_and_stays_on_website(self, mock_send_mail: Mock):
+		frappe.db.set_single_value("Incident Settings", "email_alerts", 1)
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		shown_in_website = incident.show_in_website
+		incident.ignore("Customer stopped their own benches")
+		mock_send_mail.reset_mock()  # the incident was announced when it opened
+
+		incident.resolve()
+		mock_send_mail.assert_called_once()
+		self.assertEqual(frappe.db.get_value("Incident", incident.name, "show_in_website"), shown_in_website)
+
+	@patch(
+		"press.press.doctype.incident.test_incident.MockTwilioCallList.create",
+		wraps=MockTwilioCallList("completed").create,
+	)
+	def test_ignored_incident_still_calls_customers(self, mock_calls_create):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		incident.ignore("Customer stopped their own benches")
+
+		incident._call_customer("+911234567893")
+		mock_calls_create.assert_called_once()
+
+	@patch("press.press.doctype.incident.incident.frappe.sendmail")
+	@patch("press.press.doctype.incident.incident.get_communication_info", return_value=["ops@example.com"])
+	def test_send_custom_email_mails_server_contacts_and_comments(self, _, mock_sendmail: Mock):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+
+		incident.send_custom_email("Update on your incident", "<p>Your benches were stopped.</p>")
+
+		mock_sendmail.assert_called_once()
+		self.assertEqual(mock_sendmail.call_args.kwargs["recipients"], ["ops@example.com"])
+		self.assertEqual(mock_sendmail.call_args.kwargs["subject"], "Update on your incident")
+		self.assertTrue(
+			frappe.db.exists(
+				"Comment",
+				{
+					"reference_name": incident.name,
+					"content": ("like", "%Update on your incident%"),
+				},
+			)
+		)
+
+	@patch("press.press.doctype.incident.incident.frappe.sendmail")
+	def test_press_user_cannot_ignore_incident_or_send_email(self, mock_sendmail: Mock):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": frappe.mock("email"),
+				"first_name": "Customer",
+				"send_welcome_email": 0,
+				"roles": [{"role": "Press User"}],
+			}
+		).insert()
+
+		frappe.set_user(user.name)
+		try:
+			for action in (
+				lambda: incident.ignore("Customer stopped their own benches"),
+				lambda: incident.send_custom_email("Update on your incident", "<p>Hello</p>"),
+			):
+				with self.assertRaises(frappe.PermissionError):
+					action()
+		finally:
+			frappe.set_user("Administrator")
+		self.assertFalse(frappe.db.get_value("Incident", incident.name, "ignored"))
+		mock_sendmail.assert_not_called()
+
+	@patch("press.press.doctype.incident.incident.frappe.sendmail")
+	@patch("press.press.doctype.incident.incident.get_communication_info", return_value=[])
+	def test_send_custom_email_without_recipients_is_rejected(self, _, mock_sendmail: Mock):
+		create_test_alertmanager_webhook_log()
+		incident: Incident = frappe.get_last_doc("Incident")
+
+		with self.assertRaisesRegex(frappe.ValidationError, "No one is set up to receive emails"):
+			incident.send_custom_email("Update on your incident", "<p>Hello</p>")
+		mock_sendmail.assert_not_called()

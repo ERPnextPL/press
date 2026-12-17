@@ -26,6 +26,7 @@ def create_test_plan(
 	private_benches: bool = False,
 	is_trial_plan: bool = False,
 	offsite_backups: bool = False,
+	dedicated_server_plan: bool = False,
 ):
 	"""Create test Plan doc."""
 	plan_name = plan_name or f"Test {document_type} plan {make_autoname('.#')}"
@@ -47,6 +48,7 @@ def create_test_plan(
 			"private_benches": private_benches,
 			"is_trial_plan": is_trial_plan,
 			"offsite_backups": offsite_backups,
+			"dedicated_server_plan": dedicated_server_plan,
 		}
 	)
 	if allowed_apps:
@@ -102,3 +104,34 @@ class TestSitePlan(FrappeTestCase):
 		plan = create_test_plan("Site", offsite_backups=True)
 
 		self.assertTrue(get("Site Plan", plan.name).offsite_backups)
+
+	def test_cheapest_private_bench_plan_skips_disabled_plans(self):
+		from press.press.doctype.site_plan.site_plan import get_cheapest_private_bench_plan
+
+		frappe.db.set_value("Site Plan", {"private_benches": 1}, "enabled", 0)
+		disabled = create_test_plan("Site", price_usd=1, price_inr=1, private_benches=True)
+		disabled.db_set({"enabled": 0, "legacy_plan": 1})
+		enabled = create_test_plan("Site", price_usd=2, price_inr=2, private_benches=True)
+
+		self.assertEqual(get_cheapest_private_bench_plan(), enabled.name)
+
+	def test_cheapest_private_bench_plan_for_cluster_skips_plans_of_other_providers(self):
+		from press.press.doctype.cluster.test_cluster import create_test_cluster
+		from press.press.doctype.site_plan.site_plan import get_cheapest_private_bench_plan
+
+		for provider in ("Hetzner", "AWS EC2"):
+			frappe.get_doc(
+				{"doctype": "Cloud Provider", "name": provider, "title": provider, "image": "/x.png"}
+			).insert(ignore_if_duplicate=True)
+		frappe.db.set_value("Site Plan", {"private_benches": 1}, "enabled", 0)
+		hetzner = create_test_plan("Site", price_usd=1, price_inr=1, private_benches=True)
+		hetzner.append("cloud_providers", {"cloud_provider": "Hetzner"})
+		hetzner.save()
+		aws = create_test_plan("Site", price_usd=2, price_inr=2, private_benches=True)
+		aws.append("cloud_providers", {"cloud_provider": "AWS EC2"})
+		aws.save()
+		cluster = create_test_cluster("Mumbai")
+		frappe.db.set_value("Cluster", cluster.name, "cloud_provider", "AWS EC2")
+
+		self.assertEqual(get_cheapest_private_bench_plan(cluster.name), aws.name)
+		self.assertEqual(get_cheapest_private_bench_plan(), hetzner.name)

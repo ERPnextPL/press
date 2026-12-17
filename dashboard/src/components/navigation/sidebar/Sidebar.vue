@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { Button, Dropdown } from 'frappe-ui'
-import { computed, defineAsyncComponent, provide, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, provide, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import AISupportDialog from '@/components/troubleshoot/AISupportDialog.vue'
+import { canUseTroubleshoot } from '@/components/troubleshoot/availability'
 import { session } from '@/data/session'
 import { getTeam } from '@/data/team'
 import { mobileNav, partnerRegistrationModalOpen } from '@/data/ui'
+import { renderDialog } from '@/utils/components'
 import { isMobile } from '@/utils/device'
 import { setTheme } from '@/utils/useTheme'
+import LucideTriangleAlert from '~icons/lucide/alert-triangle'
 import LucideBookText from '~icons/lucide/book-text'
 import LucideChevronDown from '~icons/lucide/chevron-down'
 import LucideGlobe from '~icons/lucide/globe'
@@ -55,11 +59,23 @@ const SwitchTeamDialog2 = defineAsyncComponent(
 	() => import('../../SwitchTeamDialog.vue'),
 )
 
+const openSupport = () => {
+	window.open(
+		'https://support.frappe.io/helpdesk/my-tickets/new?utm_source=frappe-cloud',
+		'_blank',
+	)
+}
+
 const support = () => {
-	window.open('https://support.frappe.io/helpdesk/my-tickets/new', '_blank')
+	if (!canUseTroubleshoot()) return openSupport()
+	renderDialog(h(AISupportDialog, { openSupport }))
 }
 const docs = () => {
 	window.open('https://docs.frappe.io/cloud', '_blank')
+}
+
+const recentIssues = () => {
+	window.open('https://docs.frappe.io/cloud/recent-issues', '_blank')
 }
 
 const feedback = () => {
@@ -110,6 +126,7 @@ const userDropdownOptions = [
 
 const helpDropdownOptions = [
 	{ label: 'Docs', icon: LucideBookText, onClick: docs },
+	{ label: 'Recent Issues', icon: LucideTriangleAlert, onClick: recentIssues },
 	{ label: 'Get Support', icon: LucideSupport, onClick: support },
 	{ label: 'Share Feedback', icon: LucideMessageSquareCode, onClick: feedback },
 	{ label: 'Find a Partner', icon: LucideGlobe, onClick: findPartner },

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 from collections import defaultdict
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -19,7 +20,7 @@ import requests
 import rq
 from frappe import _, has_permission
 from frappe.core.utils import find
-from frappe.frappeclient import FrappeClient, FrappeException
+from frappe.frappeclient import FrappeClient
 from frappe.model.document import Document
 from frappe.model.naming import append_number_if_name_exists
 from frappe.utils import (
@@ -27,8 +28,9 @@ from frappe.utils import (
 	cint,
 	cstr,
 	flt,
+	format_datetime,
 	get_datetime,
-	get_url,
+	get_system_timezone,
 	now_datetime,
 	sbool,
 	time_diff_in_hours,
@@ -37,7 +39,9 @@ from frappe.utils.caching import redis_cache
 
 from press.access.actions import SiteActions
 from press.access.decorators import action_guard
+from press.access.staff_roles import safe_for_readers
 from press.access.support_access import has_support_access
+from press.access.utils import is_outside_employee
 from press.exceptions import (
 	CannotChangePlan,
 	InsufficientSpaceOnServer,
@@ -45,20 +49,26 @@ from press.exceptions import (
 	SiteUnderMaintenance,
 	VolumeResizeLimitError,
 )
-from press.guards import role_guard
+from press.guards import role_guard, team_guard
 from press.marketplace.doctype.marketplace_app_plan.marketplace_app_plan import (
 	MarketplaceAppPlan,
 )
 from press.press.doctype.communication_info.communication_info import get_communication_info
 from press.press.doctype.root_domain.root_domain import get_matching_domain
-from press.press.doctype.server.server import Server, is_dedicated_server
+from press.press.doctype.server.server import (
+	Server,
+	find_recent_notice_dispatch,
+	is_dedicated_server,
+	notice_message_id,
+)
 from press.press.doctype.site.site_plan_utils import (
 	get_available_warranty_quota_for_server,
 	get_next_allowed_dedicated_product_warranty_change_date,
 )
+from press.press.doctype.team_change.pending_request import cancel_transfer_requests, transfer_action
+from press.press.doctype.team_change.team_change import request_transfer
 from press.saas.doctype.product_trial.product_trial import create_free_app_subscription
 from press.utils.jobs import has_job_timeout_exceeded
-from press.utils.telemetry import capture
 from press.utils.webhook import create_webhook_event
 
 try:
@@ -73,7 +83,7 @@ from typing import TYPE_CHECKING
 from frappe.permissions import is_system_user
 from frappe.utils.password import get_decrypted_password
 
-from press.agent import Agent, AgentRequestSkippedException
+from press.agent import Agent, AgentRequestSkippedException, check_log_name
 from press.api.client import dashboard_whitelist
 from press.overrides import get_permission_query_conditions_for_doctype
 from press.press.doctype.marketplace_app.marketplace_app import (
@@ -82,11 +92,16 @@ from press.press.doctype.marketplace_app.marketplace_app import (
 )
 from press.press.doctype.resource_tag.tag_helpers import TagHelpers
 from press.press.doctype.site_activity.site_activity import log_site_activity
-from press.press.doctype.site_analytics.site_analytics import create_site_analytics
-from press.press.doctype.site_plan.site_plan import UNLIMITED_PLANS, get_plan_config
+from press.press.doctype.site_config.site_config import (
+	decode_json_config_value,
+	decode_number_config_value,
+	parse_json_config_value,
+)
+from press.press.doctype.site_plan.site_plan import get_cheapest_private_bench_plan, get_plan_config
 from press.press.report.mariadb_slow_queries.mariadb_slow_queries import (
 	get_doctype_name,
 )
+from press.runner import Ansible
 from press.utils import (
 	convert,
 	fmt_timedelta,
@@ -103,12 +118,9 @@ from press.utils import (
 from press.utils.dns import _change_dns_record, check_dns_cname_a, create_dns_record
 
 if TYPE_CHECKING:
-	from datetime import datetime
-
 	from frappe.types import DF
 	from frappe.types.DF import Table
 
-	from press.press.doctype.account_request.account_request import AccountRequest
 	from press.press.doctype.agent_job.agent_job import AgentJob
 	from press.press.doctype.bench.bench import Bench
 	from press.press.doctype.bench_app.bench_app import BenchApp
@@ -128,6 +140,8 @@ DOCTYPE_SERVER_TYPE_MAP = {
 }
 
 ARCHIVE_AFTER_SUSPEND_DAYS = 21
+# A move between shared servers costs the site downtime, so it is rationed
+SHARED_SERVER_MOVE_COOLDOWN_DAYS = 60
 NOTIFY_BEFORE_ARCHIVAL_DAYS = 2
 CREATION_FAILURE_RETENTION_DAYS = 14
 PRIVATE_BENCH_DOC = "https://docs.frappe.io/cloud/sites/move-site-to-private-bench"
@@ -135,12 +149,16 @@ SERVER_SCRIPT_DISABLED_VERSION = (
 	15  # version from which server scripts were disabled on public benches. No longer set in site
 )
 TRANSITORY_STATES = ["Updating", "Recovering", "Pending", "Installing"]
+ENCRYPTION_KEYS = ("encryption_key", "backup_encryption_key")
 
 # Fallback when max_statement_time isn't explicitly set on the database server.
 # Ref: press/fixtures/mariadb_variable.json
 DEFAULT_MAX_STATEMENT_TIME = 3600
 # How much to bump max_statement_time by (in seconds) each time — one hour.
 STATEMENT_TIME_INCREMENT = 3600
+
+# Picking a backup time is for plans from this price up. Ref: USD 25.
+MINIMUM_BACKUP_SCHEDULE_PLAN_PRICE_USD = 25
 
 # Conditions a site must satisfy for the agent to stream offsite backup
 # artifacts straight to S3 instead of uploading them after the dump finishes.
@@ -287,6 +305,11 @@ class Site(Document, TagHelpers):
 		"standby_for_product",
 	)
 
+	# A site shows its plan, bench, server and team so the dashboard can render
+	# them. Every one of those moves through a flow that bills, schedules or
+	# migrates something — none of them through `set_value`.
+	dashboard_editable_fields = ("skip_auto_updates",)
+
 	dashboard_insert_fields = (
 		"subdomain",
 		"apps",
@@ -298,10 +321,6 @@ class Site(Document, TagHelpers):
 		"share_details_consent",
 		"server",
 	)
-	# A site shows its plan, bench, server and team so the dashboard can render
-	# them. Every one of those moves through a flow that bills, schedules or
-	# migrates something — none of them through `set_value`.
-	dashboard_editable_fields = ("skip_auto_updates",)
 
 	@staticmethod
 	def get_list_query(query, filters=None, **list_args):
@@ -366,6 +385,7 @@ class Site(Document, TagHelpers):
 		return Agent(self.database_server_name, server_type="Database Server")
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def is_replica_server_available(self) -> bool:
 		return bool(
 			frappe.db.exists(
@@ -381,6 +401,8 @@ class Site(Document, TagHelpers):
 
 	def get_doc(self, doc):
 		from press.api.client import get
+		from press.press.doctype.alertmanager_webhook_log.alertmanager_webhook_log import disk_full_servers
+		from press.press.doctype.bench.bench import get_frappe_release_timestamp
 
 		group = frappe.db.get_value(
 			"Release Group",
@@ -402,14 +424,27 @@ class Site(Document, TagHelpers):
 			order_by="name desc",
 			pluck="name",
 		)
+		doc.frappe_updated_on = get_frappe_release_timestamp(self.bench)
 		doc.owner_email = frappe.db.get_value("Team", self.team, "user")
 		doc.current_plan = get("Site Plan", self.plan) if self.plan else None
+		doc.can_schedule_backups = self.plan_allows_backup_schedule()
 		doc.last_updated = self.last_updated
 		doc.creation_failure_retention_days = CREATION_FAILURE_RETENTION_DAYS
 		doc.has_scheduled_updates = bool(
 			frappe.db.exists("Site Update", {"site": self.name, "status": "Scheduled"})
 		)
+		doc.scheduled_version_upgrade = self.get_scheduled_version_upgrade()
 		doc.update_information = self.get_update_information()
+		doc.fatal_update = (
+			frappe.db.get_value(
+				"Site Update",
+				self.fatal_site_update,
+				["update_start", "update_job", "recover_job", "backup_type", "deploy_type"],
+				as_dict=True,
+			)
+			if self.fatal_site_update
+			else None
+		)
 		doc.actions = self.get_actions()
 		server = frappe.get_value(
 			"Server",
@@ -431,6 +466,8 @@ class Site(Document, TagHelpers):
 		doc.server_provider = server.provider
 		doc.inbound_ip = self.inbound_ip
 		doc.is_dedicated_server = is_dedicated_server(self.server)
+		# on shared hosting the disk is ours to free up, not the site owner's
+		doc.is_server_disk_full = doc.is_dedicated_server and self.server in disk_full_servers()
 
 		if doc.is_dedicated_server:
 			doc.next_allowed_dedicated_product_warranty_change_date = (
@@ -443,6 +480,7 @@ class Site(Document, TagHelpers):
 			if self.status == "Suspended"
 			else None
 		)
+		doc.archival_details = self.get_archival_details() if self.status == "Archived" else None
 		doc.communication_infos = self.get_communication_infos()
 		if doc.owner == "Administrator":
 			doc.signup_by = frappe.db.get_value("Account Request", doc.account_request, "email")
@@ -455,6 +493,25 @@ class Site(Document, TagHelpers):
 			)[0]
 
 		return doc
+
+	def get_archival_details(self) -> dict | None:
+		"""Who dropped the site, when, and why."""
+		activity = frappe.db.get_value(
+			"Site Activity",
+			{"site": self.name, "action": "Archive"},
+			["owner", "creation", "reason"],
+			order_by="creation asc",  # a retried archive logs again; the first one holds the reason
+			as_dict=True,
+		)
+		if not activity:
+			return None
+
+		return {
+			# every scheduled archival runs as Administrator, which means nothing to a customer
+			"archived_by": "Frappe Cloud" if activity.owner == "Administrator" else activity.owner,
+			"archived_on": activity.creation,
+			"reason": activity.reason,
+		}
 
 	def site_action(allowed_status: list[str], disallowed_message: str | dict[str, str] | None = None):
 		def outer_wrapper(func):
@@ -515,6 +572,7 @@ class Site(Document, TagHelpers):
 		self.validate_backup_times()
 
 	def before_insert(self):
+		self.validate_remote_files_downloadable()
 		if not self.bench and self.group:
 			if self.server and not self.is_standby:
 				self.set_bench_for_server()
@@ -626,6 +684,9 @@ class Site(Document, TagHelpers):
 			)
 
 	def validate_site_plan(self):  # noqa: C901
+		if self.is_new() and not getattr(self, "subscription_plan", None) and not is_system_user():
+			# a site without a plan gets no subscription and is never billed
+			frappe.throw("Please select a plan for the site.")  # nosemgrep
 		if hasattr(self, "subscription_plan") and self.subscription_plan:
 			"""
 			If `release_groups` in site plan is empty, then site can be deployed in any release group.
@@ -685,18 +746,10 @@ class Site(Document, TagHelpers):
 				if is_plan_free:
 					frappe.throw("You can't select a free plan!")  # nosemgrep
 
+			chosen_plan = self.subscription_plan
 			# If site is on public server, don't allow unlimited plans
 			if is_site_on_public_server and plan.dedicated_server_plan:
-				self.subscription_plan = frappe.db.get_value(
-					"Site Plan",
-					{
-						"private_benches": 1,
-						"dedicated_server_plan": 0,
-						"document_type": "Site",
-						"price_inr": ["!=", 0],
-					},
-					order_by="price_inr asc",
-				)
+				self.subscription_plan = get_cheapest_private_bench_plan(self.cluster)
 
 			# If site is on dedicated server, set unlimited plan
 			elif not plan.dedicated_server_plan and not is_site_on_public_server:
@@ -708,6 +761,11 @@ class Site(Document, TagHelpers):
 						"support_included": 0,
 					},
 				)
+
+			if self.subscription_plan != chosen_plan:
+				# before_insert wrote the config from the chosen plan
+				self._update_configuration(self.get_plan_config(), save=False)
+				self.update_config_preview()
 
 	def validate_backup_times(self):
 		if self.schedule_logical_backup_at_custom_time and len(self.logical_backup_times) == 0:
@@ -733,12 +791,68 @@ class Site(Document, TagHelpers):
 					f"Multiple backups have been scheduled at following hour {h}:00:00. Please configure the newer custom backup hours to a different time of the day."
 				)
 
-	def capture_signup_event(self, event: str):
-		team = frappe.get_doc("Team", self.team)
-		if frappe.db.count("Site", {"team": team.name}) <= 1 and team.account_request:
-			account_request: AccountRequest = frappe.get_doc("Account Request", team.account_request)
-			if not (account_request.is_saas_signup() or account_request.invited_by_parent_team):
-				capture(event, "fc_signup", team.user)
+	@dashboard_whitelist()
+	@safe_for_readers
+	def get_backup_schedule(self) -> dict:
+		"""Times are on the server's clock, same as the scheduler reads them."""
+		return {
+			"custom": bool(self.schedule_logical_backup_at_custom_time),
+			"times": sorted(
+				frappe.utils.get_time(row.backup_time).strftime("%H:%M") for row in self.logical_backup_times
+			),
+		}
+
+	@dashboard_whitelist()
+	@site_action(["Active"])
+	def update_backup_schedule(self, time: str | None = None):
+		"""Move the site's backups to a time of its own. No time means back to the default schedule.
+
+		One time a day — each extra time is one more backup we pay for. We set up
+		more times than that for a site ourselves. Logical only — physical backups
+		deactivate the site while they run.
+		"""
+		self.validate_backup_schedule_is_editable()
+
+		self.logical_backup_times = []
+		if time:
+			self.append("logical_backup_times", {"backup_time": parse_backup_time(time)})
+		self.schedule_logical_backup_at_custom_time = bool(time)
+		self.save()
+
+	def validate_backup_schedule_is_editable(self):
+		if not self.plan_allows_backup_schedule():
+			frappe.throw(
+				"Your plan does not come with a backup schedule you can set. Change to a plan of USD 25 or more to select a backup time."
+			)
+		if len(self.logical_backup_times) > 1:
+			frappe.throw("We set up the backup times of your site. Write to support to change them.")
+
+	def get_scheduled_version_upgrade(self) -> dict | None:
+		"""The next scheduled Version Upgrade, so the dashboard can show it before it starts"""
+		upgrade = frappe.db.get_value(
+			"Version Upgrade",
+			{"site": self.name, "status": "Scheduled"},
+			["scheduled_time", "destination_group"],
+			as_dict=True,
+			order_by="scheduled_time asc",
+		)
+		if upgrade:
+			upgrade.version = frappe.db.get_value("Release Group", upgrade.destination_group, "version")
+		return upgrade
+
+	def plan_allows_backup_schedule(self) -> bool:
+		"""Entry-level plans stay on the default schedule.
+
+		Enterprise plans are priced at 0 and negotiated off the ladder, so the
+		cutoff only rules out the public plans under it. Offsite backups keep the
+		trial plans out, which are priced at 0 as well.
+		"""
+		if not self.plan:
+			return False
+		plan = frappe.get_cached_doc("Site Plan", self.plan)
+		if not plan.offsite_backups:
+			return False
+		return plan.price_usd == 0 or plan.price_usd >= MINIMUM_BACKUP_SCHEDULE_PLAN_PRICE_USD
 
 	def on_update(self):
 		if self.status == "Active" and self.has_value_changed("host_name"):
@@ -767,10 +881,6 @@ class Site(Document, TagHelpers):
 			"Suspended",
 		] and (self.has_value_changed("subdomain") or self.has_value_changed("domain")):
 			self.rename(self._get_site_name(self.subdomain))
-
-		# Telemetry: Send event if first site status changed to Active
-		if self.status == "Active" and self.has_value_changed("status"):
-			self.capture_signup_event("first_site_status_changed_to_active")
 
 		if self.has_value_changed("status"):
 			create_site_status_update_webhook_event(self.name)
@@ -900,7 +1010,7 @@ class Site(Document, TagHelpers):
 			row.type = key_type
 
 			if key_type == "Number":
-				key_value = int(row.value) if isinstance(row.value, float | int) else json.loads(row.value)
+				key_value = decode_number_config_value(row.value)
 			elif key_type == "Boolean":
 				key_value = (
 					row.value if isinstance(row.value, bool) else bool(sbool(json.loads(cstr(row.value))))
@@ -912,7 +1022,7 @@ class Site(Document, TagHelpers):
 				"""
 				if row.key == "allow_cors" and not is_list(row.value):
 					row.value = json.dumps([row.value])
-				key_value = json.loads(cstr(row.value))
+				key_value = decode_json_config_value(row.key, row.value)
 			else:
 				key_value = row.value
 
@@ -971,6 +1081,7 @@ class Site(Document, TagHelpers):
 
 	@dashboard_whitelist()
 	@site_action(["Active"])
+	@action_guard(SiteActions.ManageApps)
 	def install_app(self, app: str, plan: str | None = None) -> str | None:
 		self.check_marketplace_app_installable(plan)
 
@@ -988,6 +1099,7 @@ class Site(Document, TagHelpers):
 
 	@dashboard_whitelist()
 	@site_action(["Active"])
+	@action_guard(SiteActions.ManageApps)
 	def uninstall_app(self, app: str, create_offsite_backup: bool = False, feedback: str = "") -> str:
 		from press.marketplace.doctype.marketplace_app_feedback.marketplace_app_feedback import (
 			collect_app_uninstall_feedback,
@@ -1019,8 +1131,6 @@ class Site(Document, TagHelpers):
 		).insert(ignore_if_duplicate=True)
 
 	def after_insert(self):
-		self.capture_signup_event("created_first_site")
-
 		if hasattr(self, "subscription_plan") and self.subscription_plan:
 			# create subscription
 			self.create_subscription(self.subscription_plan)
@@ -1035,6 +1145,7 @@ class Site(Document, TagHelpers):
 		# log activity
 		log_site_activity(self.name, "Create")
 		self._create_default_site_domain()
+		role_guard.creation.grant(self, frappe.session.user, self.team)
 		create_dns_record(self, record_name=self._get_site_name(self.subdomain))
 		self.create_agent_request()
 
@@ -1132,8 +1243,9 @@ class Site(Document, TagHelpers):
 
 	def try_increasing_disk(self, server: "BaseServer", mountpoint: str, diff: int, err_msg: str):
 		try:
+			diff = abs(diff)
 			server.calculated_increase_disk_size(
-				mountpoint=mountpoint, additional=cint(diff / 1024 / 1024 // 1024)
+				mountpoint=mountpoint, additional=math.ceil(diff / 1024 / 1024 / 1024)
 			)
 		except VolumeResizeLimitError:
 			frappe.throw(
@@ -1242,6 +1354,7 @@ class Site(Document, TagHelpers):
 		return job.name
 
 	@frappe.whitelist()
+	@safe_for_readers
 	def last_migrate_failed(self):
 		"""Returns `True` if the last site update's(`Migrate` deploy type) migrate site job step failed, `False` otherwise"""
 
@@ -1273,8 +1386,35 @@ class Site(Document, TagHelpers):
 
 		return False
 
-	@frappe.whitelist()
-	def restore_tables(self):
+	def fetch_running_restore_tables_job(self) -> str | None:
+		return frappe.db.exists(
+			"Agent Job",
+			{
+				"site": self.name,
+				"job_type": "Restore Site Tables",
+				"status": ["in", ["Undelivered", "Running", "Pending"]],
+			},
+		)
+
+	@dashboard_whitelist()
+	def restore_tables(self, force: bool = False):
+		"""Restore the tables the failed update's recovery could not restore.
+
+		``force`` skips the checks that are judgement calls, for a system user who can
+		see more than the checks can. It never skips the concurrent-restore check, nor
+		the check that a table dump exists.
+		"""
+		# Lock the site until this request commits. The dashboard and the desk both reach
+		# this method, and two restores against one database would corrupt it.
+		frappe.db.get_value("Site", self.name, "name", for_update=True)
+		if job := self.fetch_running_restore_tables_job():
+			frappe.throw(
+				f"Table restore {job} is already running on this site. Wait for it to finish, "
+				"then reload the page."
+			)
+		self.validate_fatal_update_has_a_table_dump()
+		if not (force and is_system_user()):
+			self.validate_table_restore()
 		if not self.status_before_update:
 			self.status_before_update = self.status
 		agent = Agent(self.server)
@@ -1282,6 +1422,68 @@ class Site(Document, TagHelpers):
 		self.status = "Pending"
 		self.save()
 		return job.name
+
+	def validate_fatal_update_has_a_table_dump(self):
+		"""Refuse a restore that has no dump to read. Force does not skip this check.
+
+		Only a logical backup of a migrate update makes the table dump that this restore
+		reads. A pull update takes no backup at all. A physical update restores from a
+		snapshot, and its site stays on the destination bench. The restore finds nothing.
+		A success then activates the site and clears the fatal update.
+		"""
+		fatal_site_update = frappe.db.get_value("Site", self.name, "fatal_site_update")
+		if not fatal_site_update:
+			return
+		update = frappe.db.get_value(
+			"Site Update", fatal_site_update, ["backup_type", "deploy_type"], as_dict=True
+		)
+		if update.deploy_type != "Migrate":
+			frappe.throw(
+				f"Update {fatal_site_update} did not migrate the site, so it took no backup. "
+				"A table restore has nothing to read. Restore this site from a backup instead."
+			)
+		if update.backup_type != "Logical":
+			frappe.throw(
+				f"Update {fatal_site_update} used a {update.backup_type} backup. A "
+				f"{update.backup_type} backup makes no table dump, so a table restore has "
+				"nothing to read. Recover this site from its snapshot instead."
+			)
+
+	def validate_table_restore(self):
+		fatal_site_update = frappe.db.get_value("Site", self.name, "fatal_site_update")
+		if not fatal_site_update:
+			frappe.throw(
+				"This site has no failed update to recover from. Its tables are already "
+				"restored, or it was never broken by an update. Reload the page to see "
+				"the current state of the site."
+			)
+		# A newer update has moved the site on; its tables are not the ones to restore.
+		latest_update = frappe.db.get_value(
+			"Site Update", {"site": self.name}, "name", order_by="creation desc"
+		)
+		if latest_update != fatal_site_update:
+			frappe.throw(
+				f"Site Update {latest_update} ran after the failed one, so the backup no longer "
+				"matches this site. Restore the site from a backup instead."
+			)
+		# The restore only has one shot. Without metrics we cannot tell the database is up,
+		# so refuse and let the operator retry once the server reports itself again.
+		database_server = frappe.get_doc("Database Server", self.database_server_name)
+		if not database_server.is_mariadb_up():
+			frappe.throw("The database server is not up. Wait for it to come back, then try again.")
+		# Out of maintenance mode means someone activated the site by hand, and it may
+		# hold data that a restore would overwrite.
+		if not self.is_in_maintenance_mode():
+			frappe.throw(
+				"This site is out of maintenance mode, so it may already be active. A table "
+				"restore would overwrite its current data. If the site is still broken, "
+				"contact support."
+			)
+
+	def is_in_maintenance_mode(self) -> bool:
+		"""Read the live site config. A ping cannot tell: read-only maintenance answers it."""
+		config = Agent(self.server).get_site_info(self)["config"]
+		return bool(config.get("maintenance_mode"))
 
 	@property
 	def database_size(self) -> int:
@@ -1322,9 +1524,110 @@ class Site(Document, TagHelpers):
 
 		log_site_activity(self.name, "Clear Cache", job=job.name)
 
+	@frappe.whitelist()
+	def rotate_database_password(self):
+		frappe.only_for(["System Manager", "Press Support L1", "Press Support Engineer"], message=True)
+		self.validate_no_password_rotation_in_progress()
+		frappe.enqueue_doc(
+			self.doctype,
+			self.name,
+			"_rotate_database_password",
+			queue="long",
+			timeout=1200,
+			job_id=f"rotate_database_password:{self.name}",
+			deduplicate=True,
+		)
+
+	def validate_no_password_rotation_in_progress(self):
+		# An older rotation's job delivered after a newer one would set a stale password
+		if frappe.db.exists(
+			"Agent Job",
+			{
+				"job_type": "Update Site Configuration",
+				"site": self.name,
+				"status": ("not in", ("Success", "Failure", "Delivery Failure")),
+				"request_data": ("like", '%"db_password"%'),
+			},
+		):
+			frappe.throw(
+				"A database password rotation is still running for this site. Please try again after it finishes."
+			)
+
+	def _rotate_database_password(self):
+		self.validate_no_password_rotation_in_progress()
+		config = self.fetch_info()["config"]
+		db_user = config.get("db_user") or config["db_name"]
+		password = frappe.generate_hash(length=32)
+
+		# The bench's database server is the one in its db_host, so the one the site connects to
+		database_server_name = frappe.db.get_value("Bench", self.bench, "database_server")
+		if not database_server_name:
+			frappe.throw(
+				"This site's bench has no database server that press manages. Change the password on its database service instead."
+			)
+		database_server = frappe.get_doc("Database Server", database_server_name)
+		ansible = Ansible(
+			playbook="mariadb_change_site_password.yml",
+			server=database_server,
+			user=database_server.ssh_user or "root",
+			port=database_server.ssh_port or 22,
+			variables={"db_user": db_user, "db_password": password},
+		)
+		play = ansible.run()
+		if play.status != "Success":
+			frappe.throw(f"Couldn't change the database password. See Ansible Play {play.name}")
+
+		job = self.update_site_config_without_deduplication({"db_password": password})
+		log_site_activity(self.name, "Update Configuration", reason="Rotate database password", job=job.name)
+
+	def update_site_config_without_deduplication(self, config: dict) -> AgentJob:
+		# Reusing a pending config job would drop a rotated secret
+		return Agent(self.server).create_agent_job(
+			"Update Site Configuration",
+			f"benches/{self.bench}/sites/{self.name}/config",
+			{"config": config, "remove": []},
+			bench=self.bench,
+			site=self.name,
+			deduplicate=False,
+		)
+
+	@frappe.whitelist()
+	def rotate_saas_communication_secret(self):
+		frappe.only_for(["System Manager", "Press Support L1", "Press Support Engineer"], message=True)
+		self.validate_communication_secret_can_rotate()
+		self.saas_communication_secret = frappe.generate_hash(length=32)
+		config = {"fc_communication_secret": self.saas_communication_secret}
+		self._update_configuration(config)
+		job = self.update_site_config_without_deduplication(config)
+		# Tokens made with the old secret would keep working until they expire
+		frappe.db.delete("Site Access Token", {"site": self.name})
+		log_site_activity(
+			self.name, "Update Configuration", reason="Rotate communication secret", job=job.name
+		)
+
+	def validate_communication_secret_can_rotate(self):
+		if self.status not in ("Active", "Inactive", "Broken", "Suspended"):
+			frappe.throw(
+				f"This site is {self.status.lower()}. Rotate the communication secret after the site is active."
+			)
+		# Every full config update carries the secret, so a pending one would put the old secret back
+		if frappe.db.exists(
+			"Agent Job",
+			{
+				"job_type": "Update Site Configuration",
+				"site": self.name,
+				"status": ("not in", ("Success", "Failure", "Delivery Failure")),
+				"request_data": ("like", '%"fc_communication_secret"%'),
+			},
+		):
+			frappe.throw(
+				"A site configuration update is still running for this site. Please try again after it finishes."
+			)
+
 	@dashboard_whitelist()
 	@site_action(["Active", "Broken", "Inactive"])
 	def restore_site(self, skip_failing_patches=False):
+		self.validate_restorer()
 		if (
 			self.remote_database_file
 			and not frappe.get_doc("Remote File", self.remote_database_file).exists()
@@ -1341,9 +1644,34 @@ class Site(Document, TagHelpers):
 		self.save()
 		return job.name
 
+	def validate_restorer(self):
+		"""Only those who can download a backup can restore a site from it."""
+		self.validate_backup_access()
+		self.validate_remote_files_downloadable()
+
+	def validate_remote_files_downloadable(self):
+		from press.press.doctype.remote_file.remote_file import validate_files_downloadable
+
+		validate_files_downloadable(
+			[
+				self.remote_database_file,
+				self.remote_public_file,
+				self.remote_private_file,
+				self.remote_config_file,
+			]
+		)
+
+	def validate_backup_access(self):
+		if is_outside_employee(self.team):
+			frappe.throw(
+				"Employees cannot restore or copy a site that belongs to another team.",
+				frappe.PermissionError,
+			)
+
 	@dashboard_whitelist()
 	@site_action(["Active", "Broken", "Inactive"])
 	def restore_site_from_physical_backup(self, backup: str):
+		self.validate_backup_access()
 		if frappe.db.get_single_value("Press Settings", "disable_physical_backup"):
 			frappe.throw(
 				"Currently, Physical Backup & Restoration is disabled system wide. Please try again later."
@@ -1375,15 +1703,9 @@ class Site(Document, TagHelpers):
 	@dashboard_whitelist()
 	@site_action(["Active", "Broken", "Inactive"])
 	def restore_site_from_files(self, files, skip_failing_patches=False):
-		for key in ("database", "public", "private", "config"):
-			rf_name = files.get(key)
-			if rf_name:
-				rf_team = frappe.db.get_value("Remote File", rf_name, "team")
-				if rf_team is not None and rf_team != self.team:
-					frappe.throw(
-						_("Remote File {0} does not belong to site's team").format(rf_name),
-						frappe.PermissionError,
-					)
+		from press.press.doctype.remote_file.remote_file import validate_files_belong_to_team
+
+		validate_files_belong_to_team(files, self.team)
 		self.remote_database_file = files["database"]
 		self.remote_public_file = files["public"]
 		self.remote_private_file = files["private"]
@@ -1451,7 +1773,9 @@ class Site(Document, TagHelpers):
 	def get_backup_download_link(self, backup, file):
 		from botocore.exceptions import ClientError
 
-		if file not in ["database", "public", "private", "config"]:
+		from press.press.doctype.remote_file.remote_file import BACKUP_FILE_KEYS, RemoteFile
+
+		if file not in BACKUP_FILE_KEYS:
 			frappe.throw("Invalid file type")  # nosemgrep
 
 		try:
@@ -1460,7 +1784,7 @@ class Site(Document, TagHelpers):
 				{"name": backup, "site": self.name},
 				f"remote_{file}_file",
 			)
-			return frappe.get_doc("Remote File", remote_file).download_link
+			return RemoteFile("Remote File", remote_file).get_download_link()
 		except ClientError:
 			log_error(title="Offsite Backup Response Exception")
 
@@ -1472,6 +1796,34 @@ class Site(Document, TagHelpers):
 	def site_update_scheduled(self):
 		return frappe.db.get_value(
 			"Site Update", {"site": self.name, "status": "Scheduled"}, "scheduled_time"
+		)
+
+	def get_ongoing_backup_jobs(self) -> list[str]:
+		return frappe.get_all(
+			"Agent Job",
+			filters={
+				"site": self.name,
+				"job_type": "Backup Site",
+				"status": ("in", ["Undelivered", "Pending", "Running"]),
+			},
+			pluck="name",
+		)
+
+	def cancel_ongoing_backups(self):
+		for name in self.get_ongoing_backup_jobs():
+			job: AgentJob = frappe.get_doc("Agent Job", name)
+			job.cancel_and_mark_cancelled("A site update was started")
+
+	def is_migrate_running(self) -> bool:
+		return bool(
+			frappe.db.exists(
+				"Agent Job",
+				{
+					"site": self.name,
+					"job_type": "Update Site Migrate",
+					"status": ("in", ["Undelivered", "Pending", "Running"]),
+				},
+			)
 		)
 
 	def check_move_scheduled(self):
@@ -1508,6 +1860,7 @@ class Site(Document, TagHelpers):
 		skip_backups: bool = False,
 		physical_backup: bool = False,
 		scheduled_time: str | None = None,
+		cancel_ongoing_backups: bool = False,
 	):
 		log_site_activity(self.name, "Update")
 
@@ -1521,7 +1874,9 @@ class Site(Document, TagHelpers):
 				"status": "Scheduled" if scheduled_time else "Pending",
 				"scheduled_time": scheduled_time,
 			}
-		).insert()
+		)
+		doc.flags.cancel_ongoing_backups = cancel_ongoing_backups
+		doc.insert()
 		return doc.name
 
 	@dashboard_whitelist()
@@ -1565,6 +1920,7 @@ class Site(Document, TagHelpers):
 		type: Literal[
 			"Move Site To Different Server / Bench",
 			"Move Site To Different Region",
+			"Move Site To Another Shared Server",
 		],
 		group: str | None = None,
 		server: str | None = None,
@@ -1627,6 +1983,23 @@ class Site(Document, TagHelpers):
 					"scheduled_time": scheduled_time,
 				}
 			).insert()
+		elif type == "Move Site To Another Shared Server":
+			# Refuse before the action exists, so a blocked move leaves nothing behind
+			self.validate_shared_server_move_cooldown()
+			doc = frappe.get_doc(
+				{
+					"doctype": "Site Action",
+					"site": self.name,
+					"action_type": type,
+					"arguments": json.dumps(
+						{
+							"destination_server": server,
+							"skip_failing_patches": skip_failing_patches,
+						}
+					),
+					"scheduled_time": scheduled_time,
+				}
+			).insert()
 		elif type == "Move Site To Different Region":
 			doc = frappe.get_doc(
 				{
@@ -1663,7 +2036,7 @@ class Site(Document, TagHelpers):
 
 	@frappe.whitelist()
 	def move_to_bench(self, bench, deactivate=True, skip_failing_patches=False):
-		frappe.only_for("System Manager")
+		frappe.only_for(["System Manager", "Press Support Engineer"])
 		self.ready_for_move()
 
 		if bench == self.bench:
@@ -1720,6 +2093,11 @@ class Site(Document, TagHelpers):
 			site_migration.start()
 
 		return site_migration
+
+	@property
+	def serves_requests_before_update(self) -> bool:
+		"""A broken site still serves requests, so an update must not leave it in maintenance mode."""
+		return self.status_before_update in ("Active", "Broken")
 
 	def reset_previous_status(self, fix_broken=False):
 		if self.status == "Archived":
@@ -1812,10 +2190,13 @@ class Site(Document, TagHelpers):
 
 		:returns: None if key not in config.
 		"""
-		key_obj = find(self.configuration, lambda x: x.key == key)
-		if key_obj:
-			return json.loads(key_obj.get("value"))
-		return None
+		row = find(self.configuration, lambda x: x.key == key)
+		if not row:
+			return None
+		# Only the structured types are JSON-encoded; a String or Password row holds its value raw
+		if isinstance(row.value, str) and (row.type or row.get_type()) in ("Number", "Boolean", "JSON"):
+			return json.loads(row.value)
+		return row.value
 
 	def add_domain_to_config(self, domain: str):
 		domains = set(self.get_config_value_for_key("domains") or [])
@@ -2009,11 +2390,12 @@ class Site(Document, TagHelpers):
 		from press.press.doctype.remote_file.remote_file import (
 			delete_remote_backup_objects,
 		)
+		from press.press.doctype.site_backup.site_backup import REMOTE_FILE_FIELDS
 
 		log_site_activity(self.name, "Drop Offsite Backups")
 		self.unavail_bahrain_backups()  # TODO remove this after bahrain issue is resolved at aws
 
-		sites_remote_files = []
+		sites_remote_files: list[str] = []
 		all_backups = frappe.get_all(
 			"Site Backup",
 			filters={
@@ -2029,16 +2411,12 @@ class Site(Document, TagHelpers):
 		for backup_files in frappe.get_all(
 			"Site Backup",
 			filters={"name": ("in", site_backups)},
-			fields=[
-				"remote_database_file",
-				"remote_public_file",
-				"remote_private_file",
-			],
+			fields=list(REMOTE_FILE_FIELDS),
 			as_list=True,
 			order_by="creation desc",
 			ignore_ifnull=True,
 		):
-			sites_remote_files += backup_files
+			sites_remote_files.extend(file for file in backup_files if file)
 
 		if not sites_remote_files:
 			return None
@@ -2053,63 +2431,33 @@ class Site(Document, TagHelpers):
 		return delete_remote_backup_objects(sites_remote_files)
 
 	@dashboard_whitelist()
+	@team_guard.only_admin()
 	def send_change_team_request(self, team_mail_id: str, reason: str):
 		"""Send email to team to accept site transfer request"""
+		request_transfer(self, team_mail_id, reason, title=self.host_name or self.name)
 
-		if self.team != get_current_team():
-			frappe.throw(
-				"You don't seem to be a member of {self.team}. You should be a member of the team owning the site to initiate a site ownership transfer. Please verify with your team admin and retry."
-			)
-
-		if not frappe.db.exists("Team", {"user": team_mail_id, "enabled": 1}):
-			frappe.throw("No Active Team record found.")  # nosemgrep
-
-		old_team = frappe.db.get_value("Team", self.team, "user")
-
-		if old_team == team_mail_id:
-			frappe.throw(f"Site is already owned by the team {team_mail_id}")  # nosemgrep
-
-		key = frappe.generate_hash("Site Transfer Link", 20)
-		frappe.get_doc(
-			{
-				"doctype": "Team Change",
-				"document_type": "Site",
-				"document_name": self.name,
-				"to_team": frappe.db.get_value("Team", {"user": team_mail_id, "enabled": 1}),
-				"from_team": self.team,
-				"reason": reason,
-				"key": key,
-			}
-		).insert()
-
-		link = get_url(f"/api/method/press.api.site.confirm_site_transfer?key={key}")
-
-		if frappe.conf.developer_mode:
-			print(f"\nSite transfer link for {team_mail_id}\n{link}\n")
-
-		frappe.sendmail(
-			recipients=team_mail_id,
-			subject="Transfer Site Ownership Confirmation",
-			template="transfer_team_confirmation",
-			args={
-				"name": self.host_name or self.name,
-				"type": "site",
-				"old_team": old_team,
-				"new_team": team_mail_id,
-				"transfer_url": link,
-			},
-		)
+	@dashboard_whitelist()
+	@team_guard.only_admin()
+	def cancel_change_team_request(self):
+		"""Withdraw the transfer request before the receiving team accepts it"""
+		cancel_transfer_requests(self)
 
 	@dashboard_whitelist()
 	@site_action(["Active", "Broken"])
-	@action_guard(SiteActions.LoginAsAdmin)
 	def login_as_admin(self, reason=None):
 		sid = self.login(reason=reason)
 		return f"https://{self.host_name or self.name}/app?sid={sid}"
 
 	@dashboard_whitelist()
 	@site_action(["Active"])
+	@action_guard(SiteActions.LoginAsAdmin)
 	def login_as_team(self, reason=None):
+		reason = f"Logged in as the team user. {reason or ''}".strip()
+		log_site_activity(self.name, "Login as Administrator", reason=reason)
+		return self.team_login_url()
+
+	def team_login_url(self):
+		"""Not whitelisted: the caller checks consent and logs the activity."""
 		if self.additional_system_user_created:
 			team_user = frappe.db.get_value("Team", self.team, "user")
 			sid = self.get_login_sid(user=team_user)
@@ -2141,6 +2489,7 @@ class Site(Document, TagHelpers):
 			frappe.throw(str(e))  # nosemgrep
 
 	@frappe.whitelist()
+	@action_guard(SiteActions.LoginAsAdmin)
 	def login(self, reason=None):
 		log_site_activity(self.name, "Login as Administrator", reason=reason)
 		return self.get_login_sid()
@@ -2158,6 +2507,7 @@ class Site(Document, TagHelpers):
 
 	@frappe.whitelist()
 	def show_admin_password(self):
+		frappe.only_for("System Manager")
 		frappe.msgprint(self.get_password("admin_password"), title="Password", indicator="green")
 
 	def get_connection_as_admin(self):
@@ -2225,12 +2575,6 @@ class Site(Document, TagHelpers):
 	def fetch_info(self, database_only=False):
 		agent = Agent(self.server)
 		return agent.get_site_info(self, database_only=database_only)
-
-	def fetch_analytics(self):
-		agent = Agent(self.server)
-		if agent.should_skip_requests():
-			return None
-		return agent.get_site_analytics(self)
 
 	def get_disk_usages(self):
 		try:
@@ -2383,68 +2727,6 @@ class Site(Document, TagHelpers):
 		if to_save:
 			self.save()
 
-	def sync_analytics(self, analytics=None):
-		if not analytics:
-			analytics = self.fetch_analytics()
-		if analytics:
-			create_site_analytics(self.name, analytics)
-
-	def create_sync_user_webhook(self):
-		"""
-		Create 3 webhook records in the site to sync the user with press
-		- One for user record creation
-		- One for user record update
-		- One for user record deletion
-		"""
-		conn = self.get_connection_as_admin()
-		doctype_data = {
-			"doctype": "Webhook",
-			"webhook_doctype": "User",
-			"enabled": 1,
-			"request_url": "https://frappecloud.com/api/method/press.api.site_login.sync_product_site_user",
-			"request_method": "POST",
-			"request_structure": "JSON",
-			"webhook_json": """{ "user_info": { "email": "{{doc.email}}", "enabled": "{{doc.enabled}}" } }""",
-			"webhook_headers": [
-				{"key": "x-site", "value": self.name},
-				{"key": "Content-Type", "value": "application/json"},
-				{"key": "x-site-token", "value": self.saas_communication_secret},
-			],
-		}
-
-		webhook_data = [
-			{
-				"name": "Sync User records with Frappe Cloud on create",
-				"webhook_docevent": "after_insert",
-			},
-			{
-				"name": "Sync User records with Frappe Cloud on update",
-				"webhook_docevent": "on_update",
-				"condition": """doc.has_value_changed("enabled")""",
-			},
-			{
-				"name": "Sync User records with Frappe Cloud on delete",
-				"webhook_docevent": "on_trash",
-			},
-		]
-
-		for webhook in webhook_data:
-			try:
-				conn.insert({**doctype_data, **webhook})
-			except FrappeException as ex:
-				if "frappe.exceptions.DuplicateEntryError" not in str(ex):
-					raise ex
-
-	def sync_users_to_product_site(self, analytics=None):
-		from press.press.doctype.site_user.site_user import create_user_for_product_site
-
-		if self.is_standby:
-			return
-		if not analytics:
-			analytics = self.fetch_analytics()
-		if analytics:
-			create_user_for_product_site(self.name, analytics)
-
 	def prefill_setup_wizard(self, system_settings_payload: dict, user_payload: dict):
 		"""Prefill setup wizard with the given payload.
 
@@ -2499,10 +2781,6 @@ class Site(Document, TagHelpers):
 
 		self.save()
 
-		# Telemetry: Capture event for setup wizard completion
-		if self.setup_wizard_complete:
-			self.capture_signup_event("first_site_setup_wizard_completed")
-
 		return setup_complete
 
 	def fetch_setup_wizard_complete_status(self):
@@ -2518,6 +2796,11 @@ class Site(Document, TagHelpers):
 					now_datetime(), seconds=exponential_backoff_duration
 				)
 				self.save()
+
+	@frappe.whitelist()
+	def empty_creation_failed(self):
+		"""Unblock site actions on a working site that a failed restore marked as failed"""
+		self.db_set("creation_failed", None)
 
 	@frappe.whitelist()
 	def set_status_based_on_ping(self):
@@ -2609,7 +2892,8 @@ class Site(Document, TagHelpers):
 			)
 
 	def validate_encryption_key(self, key: str, value: Any):
-		if key != "encryption_key" or key != "backup_encryption_key":
+		# The dashboard sends the masked value when a password key is saved unchanged
+		if key not in ENCRYPTION_KEYS or value == "*******":
 			return
 		from cryptography.fernet import Fernet, InvalidToken
 
@@ -2654,7 +2938,7 @@ class Site(Document, TagHelpers):
 			elif _type == "Boolean":
 				value = bool(sbool(value))
 			elif _type == "JSON":
-				value = frappe.parse_json(value)
+				value = parse_json_config_value(key, value)
 			elif _type == "Password" and value == "*******":
 				value = frappe.get_value("Site Config", {"key": key, "parent": self.name}, "value")
 			sanitized_config[key] = value
@@ -2918,6 +3202,18 @@ class Site(Document, TagHelpers):
 		validate_plan(self.server, self.name, plan)
 		self.change_plan(plan)
 
+	@dashboard_whitelist()
+	@safe_for_readers
+	def last_plan_change(self):
+		"""Most recent plan change for this site, for showing 'last changed on' in the dashboard."""
+		return frappe.db.get_value(
+			"Site Plan Change",
+			{"site": self.name},
+			["from_plan", "to_plan", "type", "creation"],
+			order_by="creation desc",
+			as_dict=True,
+		)
+
 	def change_plan(self, plan, ignore_card_setup=False):
 		self.can_change_plan(ignore_card_setup)
 		self.reset_disk_usage_exceeded_status(save=False)
@@ -2988,8 +3284,8 @@ class Site(Document, TagHelpers):
 		if self.plan and plan.is_trial_plan:
 			frappe.throw(
 				_(
-					"The site {self.name} is currently on a trial plan. Cannot <b>deactivate site on a trial plan</b>"
-				)
+					"The site {0} is currently on a trial plan. Cannot <b>deactivate site on a trial plan</b>"
+				).format(self.name)
 			)
 
 		if self.plan and plan.is_frappe_plan:
@@ -3022,6 +3318,28 @@ class Site(Document, TagHelpers):
 
 		self.update_site_status_on_proxy("activated")
 		self.reactivate_app_subscriptions()
+
+	def get_restore_hold(self) -> str | None:
+		"""The status that a hold gives the site. A restore replaces the status with Pending, so read the hold."""
+		if not self.get_config_value_for_key("maintenance_mode"):
+			return None
+		# Support can restore a suspended site. Activate keeps suspended_at, so also need maintenance_mode.
+		return "Suspended" if self.suspended_at else "Inactive"
+
+	def activate_after_restore(self):
+		"""A restore marks the site Active, so also remove the hold of a deactivated site."""
+		if self.get_restore_hold() != "Inactive":
+			return
+		log_site_activity(self.name, "Activate Site", "Restore")
+		self.update_site_config({"maintenance_mode": 0})
+		self.update_site_status_on_proxy("activated")
+
+	def keep_suspension_after_restore(self, restore_ran: bool):
+		"""The Pending save of the restore enabled the subscription again."""
+		if restore_ran:
+			# A restored config file turns maintenance_mode off on the server
+			self.update_site_config({"maintenance_mode": 1})
+		self.disable_subscription()
 
 	@frappe.whitelist()
 	def suspend(self, reason=None, skip_reload=False):
@@ -3146,8 +3464,8 @@ class Site(Document, TagHelpers):
 	def get_plan_config(self, plan=None):
 		plan = self.get_plan_name(plan)
 		config = get_plan_config(plan)
-		if plan in UNLIMITED_PLANS:
-			# PERF: do not enable usage tracking on unlimited sites.
+		if plan and frappe.db.get_value("Site Plan", plan, "dedicated_server_plan"):
+			# PERF: do not enable usage tracking on dedicated server sites.
 			config["rate_limit"] = {}
 		return config
 
@@ -3257,6 +3575,9 @@ class Site(Document, TagHelpers):
 		release_group_names = []
 		host_on_shared_server = False
 		plan_name = self.get_plan_name()
+
+		if self.is_standby:
+			host_on_shared_server = True
 		if plan_name:
 			release_group_names = frappe.db.get_all(
 				"Site Plan Release Group",
@@ -3295,7 +3616,7 @@ class Site(Document, TagHelpers):
 				"from_plan": "",
 				"to_plan": plan,
 				"type": "Initial Plan",
-				"timestamp": self.creation,
+				"timestamp": self.signup_time or self.creation,
 			}
 		).insert(ignore_permissions=True)
 
@@ -3310,6 +3631,35 @@ class Site(Document, TagHelpers):
 			for_update=True,
 		):
 			frappe.throw("Database Access is already being enabled on this site. Please check after a while.")
+
+	@dashboard_whitelist()
+	def get_auto_update_window(self):
+		"""Tell when an automatic update of this site can start.
+
+		The dashboard shows this, because the user cannot see the update window
+		anywhere else.
+		"""
+		from press.press.doctype.site_update.site_update import (
+			DEFAULT_SITE_TIMEZONE,
+			get_deploy_hour_windows,
+		)
+
+		if self.only_update_at_specified_time:
+			# This schedule runs on the clock of the platform, not of the site.
+			return {
+				"timezone": get_system_timezone(),
+				"windows": None,
+				"frequency": self.update_trigger_frequency,
+				"time": self.update_trigger_time,
+				"weekday": self.update_on_weekday,
+				"day_of_month": self.update_on_day_of_month,
+				"end_of_month": self.update_end_of_month,
+			}
+
+		return {
+			"timezone": self.timezone or DEFAULT_SITE_TIMEZONE,
+			"windows": get_deploy_hour_windows(),
+		}
 
 	def get_auto_update_info(self):
 		fields = [
@@ -3368,6 +3718,7 @@ class Site(Document, TagHelpers):
 		)
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def optimize_tables(self, ignore_checks: bool = True, tables: list[str] | None = None):
 		if not ignore_checks and (job := self.fetch_running_optimize_tables_job()):
 			# check for running `Optimize Tables` agent job
@@ -3386,6 +3737,24 @@ class Site(Document, TagHelpers):
 		}
 
 	@dashboard_whitelist()
+	@safe_for_readers
+	@action_guard(SiteActions.DevTools)
+	def get_prunable_logs(self, reload: bool = False):
+		from press.press.doctype.site.log_pruning import get_prunable_logs
+
+		return get_prunable_logs(self, reload=bool(cint(reload)))
+
+	@dashboard_whitelist()
+	@site_action(["Active", "Inactive", "Suspended", "Broken"])
+	@action_guard(SiteActions.DevTools)
+	def prune_logs(self, doctypes: list[str], older_than_days: int):
+		from press.press.doctype.site.log_pruning import prune_logs
+
+		return prune_logs(self, doctypes, older_than_days)
+
+	@dashboard_whitelist()
+	@safe_for_readers
+	@action_guard(SiteActions.DevTools)
 	def get_database_performance_report(self):
 		from press.press.report.mariadb_slow_queries.mariadb_slow_queries import get_data as get_slow_queries
 
@@ -3497,10 +3866,20 @@ class Site(Document, TagHelpers):
 		return Agent(self.server).get(f"benches/{self.bench}/sites/{self.name}/logs")
 
 	def get_server_log(self, log):
+		check_log_name(log)
 		return Agent(self.server).get(f"benches/{self.bench}/sites/{self.name}/logs/{log}")
 
 	def get_server_log_for_log_browser(self, log):
+		check_log_name(log)
 		return Agent(self.server).get(f"benches/{self.bench}/sites/{self.name}/logs_v2/{log}")
+
+	def get_server_log_lines(self, log, lines: int | None = None, search: str | None = None):
+		"""The log's last lines, or its last lines that hold `search`. An older agent sends it whole."""
+		from press.agent import log_window
+
+		check_log_name(log)
+		path = f"benches/{self.bench}/sites/{self.name}/logs/{log}"
+		return Agent(self.server).get(log_window(path, lines, search))
 
 	@property
 	def has_paid(self) -> bool:
@@ -3731,10 +4110,12 @@ class Site(Document, TagHelpers):
 
 	@dashboard_whitelist()
 	@redis_cache(ttl=60)
+	@safe_for_readers
 	def get_current_usage(self):
 		return self.current_usage
 
 	@frappe.whitelist()
+	@safe_for_readers
 	def get_actions(self):
 		actions = [
 			{
@@ -3757,12 +4138,15 @@ class Site(Document, TagHelpers):
 				"button_label": "Manage",
 				"doc_method": "dummy",
 			},
-			{
-				"action": "Transfer site",
-				"description": "Transfer ownership of this site to another team",
-				"button_label": "Transfer",
-				"doc_method": "send_change_team_request",
-			},
+			transfer_action(
+				self,
+				{
+					"action": "Transfer site",
+					"description": "Transfer ownership of this site to another team",
+					"button_label": "Transfer",
+					"doc_method": "send_change_team_request",
+				},
+			),
 			{
 				"action": "Version upgrade",
 				"description": "Upgrade your site to a major version",
@@ -3810,6 +4194,13 @@ class Site(Document, TagHelpers):
 				"description": "Restore with database, public and private files from another site",
 				"button_label": "Restore",
 				"doc_method": "restore_site_from_files",
+				"group": "Dangerous Actions",
+			},
+			{
+				"action": "Prune old logs",
+				"description": "Delete old document versions, error logs and other logs to free up database space",
+				"button_label": "Prune",
+				"doc_method": "prune_logs",
 				"group": "Dangerous Actions",
 			},
 			{
@@ -3887,6 +4278,7 @@ class Site(Document, TagHelpers):
 		return response
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def fetch_database_table_schema(self, reload=False):
 		"""
 		Store dump in redis cache
@@ -3913,15 +4305,15 @@ class Site(Document, TagHelpers):
 					"data": json.loads(frappe.cache().get_value(key_for_schema)),
 				}
 
-		# Check if any agent job is created within 5 minutes and in pending/running condition
-		# Checks to prevent duplicate agent job creation due to race condition
+		# An unfinished job from the last 30 minutes blocks a new one, so repeated calls
+		# cannot pile up jobs while the server is slow to answer
 		if not frappe.db.exists(
 			"Agent Job",
 			{
 				"job_type": "Fetch Database Table Schema",
 				"site": self.name,
 				"status": ["in", ["Undelivered", "Pending", "Running"]],
-				"creation": (">", frappe.utils.add_to_date(None, minutes=-5)),
+				"creation": (">", frappe.utils.add_to_date(None, minutes=-30)),
 			},
 		):
 			# create the agent job and put it in loading state
@@ -3935,6 +4327,8 @@ class Site(Document, TagHelpers):
 		}
 
 	@dashboard_whitelist()
+	@safe_for_readers
+	@action_guard(SiteActions.DevTools)
 	def fetch_database_processes(self):
 		agent = Agent(self.server)
 		if agent.should_skip_requests():
@@ -3942,6 +4336,7 @@ class Site(Document, TagHelpers):
 		return agent.fetch_database_processes(self)
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def fetch_database_locks(self):
 		agent = Agent(self.database_server_name, "Database Server")
 		# if agent.should_skip_requests():
@@ -3990,6 +4385,7 @@ class Site(Document, TagHelpers):
 		return filtered_results
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def kill_database_process(self, id):
 		agent = Agent(self.server)
 		if agent.should_skip_requests():
@@ -4007,6 +4403,7 @@ class Site(Document, TagHelpers):
 		return agent.kill_database_process(self, id)
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def run_sql_query_in_database(self, query: str, commit: bool):
 		if not query:
 			return {"success": False, "output": "SQL Query cannot be empty"}
@@ -4025,6 +4422,7 @@ class Site(Document, TagHelpers):
 		return response
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def suggest_database_indexes(self):
 		from press.press.report.mariadb_slow_queries.mariadb_slow_queries import get_data as get_slow_queries
 
@@ -4082,6 +4480,7 @@ class Site(Document, TagHelpers):
 		}
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def add_database_index(self, table, column):
 		record = frappe.db.exists(
 			"Agent Job",
@@ -4169,6 +4568,7 @@ class Site(Document, TagHelpers):
 		)
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def binlog_indexing_service_status(self):
 		hosted_on_shared_server = bool(
 			frappe.db.get_value("Database Server", self.database_server_name, "public", cache=True)
@@ -4196,6 +4596,7 @@ class Site(Document, TagHelpers):
 		return data
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def fetch_binlog_timeline(  # noqa: C901
 		self,
 		start: int,
@@ -4276,6 +4677,7 @@ class Site(Document, TagHelpers):
 		}
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def search_binlogs(
 		self,
 		start: int,
@@ -4312,6 +4714,7 @@ class Site(Document, TagHelpers):
 		)
 
 	@dashboard_whitelist()
+	@action_guard(SiteActions.DevTools)
 	def fetch_queries_from_binlog(self, row_ids: dict[str, list[int]]):
 		# Don't allow to fetch more than 100 rows at a time
 		total_row_ids = sum(len(v) for v in row_ids.values())
@@ -4323,6 +4726,7 @@ class Site(Document, TagHelpers):
 		)
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def get_communication_infos(self):
 		return (
 			[{"channel": c.channel, "type": c.type, "value": c.value} for c in self.communication_infos]
@@ -4339,6 +4743,7 @@ class Site(Document, TagHelpers):
 		update_infos("Site", self.name, values)
 
 	@dashboard_whitelist()
+	@safe_for_readers
 	def get_migration_options(self):  # noqa
 		release_group: ReleaseGroup = frappe.get_doc("Release Group", self.group)
 		version = frappe.db.get_value("Release Group", self.group, "version")
@@ -4447,7 +4852,7 @@ class Site(Document, TagHelpers):
 			region.inbound_ip = self.inbound_ip_in_cluster(region.name)
 
 		return {
-			"has_recent_failed_migration": self.has_recent_failed_migration(),
+			"recent_failed_migration_servers": self.recent_failed_migration_servers(),
 			"In-Place Migrate Site": {
 				"hidden": False,
 				"allow_scheduling": False,
@@ -4474,17 +4879,175 @@ class Site(Document, TagHelpers):
 					"has_domain_with_a_record": self.has_domain_with_a_record,
 				},
 			},
+			"Move Site To Another Shared Server": {
+				"hidden": not self.is_on_shared_server,
+				"allow_scheduling": True,
+				"button_label": "Move Site",
+				"options": {
+					"region": self.region_title,
+					"cooldown_days": SHARED_SERVER_MOVE_COOLDOWN_DAYS,
+				},
+			},
 		}
 
-	def has_recent_failed_migration(self) -> bool:
-		# A failed move leaves restore files behind, so a retry hits the space pre-check.
-		return frappe.db.exists(
-			"Site Migration",
+	@property
+	def is_on_shared_server(self) -> bool:
+		return not is_dedicated_server(self.server)
+
+	@property
+	def region_title(self) -> str:
+		return frappe.get_cached_value("Cluster", self.cluster, "title") or self.cluster
+
+	@dashboard_whitelist()
+	@safe_for_readers
+	def get_shared_server_migration_target(self) -> dict:
+		"""Shared server this site moves to, and the room it has to spare."""
+		if not self.is_on_shared_server:
+			frappe.throw(
+				"This site is not on a shared server, so it can't move to another one."
+				" Use the bench or the region move instead."
+			)
+
+		self.validate_shared_server_move_cooldown()
+		return {
+			"region": self.region_title,
+			"destination_server": self.pick_shared_server_for_migration(),
+		}
+
+	def validate_shared_server_move_cooldown(self, exclude_action: str | None = None) -> None:
+		"""One move per cooldown, so a site can't hop from one shared server to the next."""
+		next_move = self.next_shared_server_move_allowed_on(exclude_action)
+		if not next_move or get_datetime() >= next_move:
+			return
+
+		frappe.throw(
+			f"This site already moved to another shared server in the last"
+			f" {SHARED_SERVER_MOVE_COOLDOWN_DAYS} days. It can move again after"
+			f" {format_datetime(next_move, 'MMM d, YYYY')}."
+		)
+
+	def next_shared_server_move_allowed_on(self, exclude_action: str | None = None) -> datetime | None:
+		"""When the last move that took, or is about to take, frees the site to move again."""
+		filters = {
+			"site": self.name,
+			"action_type": "Move Site To Another Shared Server",
+			"status": ("in", ("Scheduled", "Running", "Success")),
+		}
+		if exclude_action:
+			filters["name"] = ("!=", exclude_action)
+
+		last_move = frappe.db.get_value("Site Action", filters, "creation", order_by="creation desc")
+		if not last_move:
+			return None
+
+		return add_to_date(last_move, days=SHARED_SERVER_MOVE_COOLDOWN_DAYS)
+
+	def pick_shared_server_for_migration(self, server: str | None = None) -> dict:
+		"""The roomiest shared server, or the one asked for while it still has room."""
+		servers = self.shared_servers_with_free_capacity()
+		if server:
+			servers = [candidate for candidate in servers if candidate["name"] == server]
+			if not servers:
+				frappe.throw(
+					f"Shared server {server} has no room for this site right now. Please try again later."
+				)
+
+		if not servers:
+			self._throw_no_shared_server_available()
+
+		return servers[0]
+
+	def _throw_no_shared_server_available(self):
+		"""Nowhere to go and no room to go to are different problems for the reader."""
+		servers = self.other_shared_servers_in_region()
+		if not servers:
+			frappe.throw(
+				f"{self.region_title} has no other shared server to move this site to."
+				" Please move the site to a different region instead."
+			)
+
+		if self.is_group_public and not self.active_benches_on_shared_servers(list(servers)):
+			frappe.throw(
+				f"This site's shared bench runs on no other server in {self.region_title},"
+				" so there is nowhere to move it. Please move the site to a different region instead."
+			)
+
+		frappe.throw(
+			f"No other shared server in {self.region_title} has room for this site right now."
+			" Please try again later, or move the site to a different region."
+		)
+
+	def shared_servers_with_free_capacity(self) -> list[dict]:
+		"""Shared servers in this region with room for this site, the best destination first.
+
+		A server that already runs the site's bench comes first, because moving there needs no build.
+		"""
+		from press.press.doctype.server.server_monitoring import get_public_servers_with_free_capacity
+
+		servers = self.other_shared_servers_in_region()
+		benches = self.active_benches_on_shared_servers(list(servers))
+		if self.is_group_public:
+			# A shared bench is ours to deploy, so only servers already running it will do
+			servers = {name: title for name, title in servers.items() if name in benches}
+		if not servers:
+			return []
+
+		destinations = [
 			{
+				**server,
+				"title": servers[server["name"]] or server["name"],
+				"bench": benches.get(server["name"]),
+				"needs_deploy": server["name"] not in benches,
+			}
+			for server in get_public_servers_with_free_capacity(list(servers))
+		]
+		# Stable sort, so the roomiest server still wins within each half
+		destinations.sort(key=lambda destination: destination["needs_deploy"])
+		return destinations
+
+	def other_shared_servers_in_region(self) -> dict[str, str]:
+		"""Shared servers in this site's region that are open to taking it, by name and title."""
+		servers = frappe.get_all(
+			"Server",
+			filters={
+				"status": "Active",
+				"public": 1,
+				"cluster": self.cluster,
+				"name": ("!=", self.server),
+				"exclude_for_scheduling": 0,
+			},
+			fields=["name", "title"],
+		)
+		return {server.name: server.title for server in servers}
+
+	def active_benches_on_shared_servers(self, servers: list[str]) -> dict[str, str]:
+		"""Latest active bench of this site's bench group on each of those servers."""
+		if not servers:
+			return {}
+
+		benches = frappe.get_all(
+			"Bench",
+			filters={"group": self.group, "status": "Active", "server": ("in", servers)},
+			fields=["name", "server"],
+			order_by="creation desc",
+		)
+
+		latest: dict[str, str] = {}
+		for bench in benches:
+			latest.setdefault(bench.server, bench.name)
+		return latest
+
+	def recent_failed_migration_servers(self) -> list[str]:
+		# A failed move leaves restore files on its destination, so a retry there hits the space pre-check.
+		return frappe.get_all(
+			"Site Migration",
+			filters={
 				"site": self.name,
 				"status": "Failure",
 				"creation": (">", frappe.utils.add_to_date(frappe.utils.now(), days=-1)),
 			},
+			pluck="destination_server",
+			distinct=True,
 		)
 
 	@property
@@ -4539,6 +5102,14 @@ class Site(Document, TagHelpers):
 		if not d:
 			return None
 		return str(timedelta(seconds=round(d.total_seconds() * 2)))
+
+
+def parse_backup_time(time: str) -> str:
+	try:
+		parsed = datetime.strptime(time, "%H:%M")
+	except (TypeError, ValueError):
+		frappe.throw(f"{time} is not a valid backup time. Use HH:MM.")
+	return parsed.strftime("%H:%M:00")
 
 
 def get_inbound_ip(server: str) -> str | None:
@@ -4662,6 +5233,13 @@ def update_backup_restoration_test_status(job, updated_status):
 		status_map[updated_status],
 	)
 	frappe.db.commit()
+	if status_map[updated_status] == "Failure":
+		from press.press.doctype.backup_restoration_test.backup_test import (
+			alert_backup_restoration_test_failure,
+		)
+
+		url = frappe.utils.get_url_to_form("Backup Restoration Test", backup_tests[0])
+		alert_backup_restoration_test_failure(f"Test site {job.site} is broken: {url}")
 
 
 def process_new_site_job_update(job):  # noqa: C901
@@ -4786,7 +5364,14 @@ def process_add_domain_job_update(job):
 		product_trial_request.update_status_from_agent_jobs()
 
 		site_domain = json.loads(job.request_data).get("domain")
+		site_domain_status = frappe.db.get_value("Site Domain", site_domain, "status")
+		if site_domain_status != "Active":
+			return
+
 		site = Site("Site", job.site)
+		if site.host_name == site_domain:
+			return  # already set by process_add_domain_to_upstream_job_update
+
 		auto_generated_domain = site.host_name
 		site.host_name = site_domain
 		site.save()
@@ -4814,20 +5399,8 @@ def get_remove_step_status(job):
 		for_update=True,
 	)
 
-	if (
-		remove_step_name == "Archive Site"
-		and status == "Skipped"
-		and (
-			frappe.db.get_value(
-				"Agent Job Step",
-				{"step_name": "Backup Site", "agent_job": job.name},
-				"status",
-				for_update=True,
-			)
-			== "Failure"
-		)
-	):
-		# consider as failure if archive was skipped because of backup failure
+	if status == "Skipped" and job.status != "Success":
+		# The step never ran. The job died before it, so nothing was removed.
 		status = "Failure"
 	return status
 
@@ -4917,7 +5490,9 @@ def process_archive_site_job_update(job: "AgentJob"):
 		return
 	from press.press.doctype.site_backup.site_backup import _create_site_backup_from_agent_job
 
-	_create_site_backup_from_agent_job(job)
+	# The backup is in the Archive Site job, even when the upstream job finishes last
+	archive_job = job if job.job_type == "Archive Site" else other_job
+	_create_site_backup_from_agent_job(archive_job)
 
 	site = Site("Site", job.site)
 	site.delete_physical_backups()
@@ -4987,23 +5562,32 @@ def process_marketplace_hooks_for_backup_restore(apps_from_backup: set[str], sit
 			marketplace_app_hook(app=app, site=site, op="uninstall")
 
 
-def process_restore_job_update(job, force=False):
-	"""
-	force: force updates apps table sync
-	"""
-	updated_status = {
+def get_status_after_restore(job_status: str, hold: str | None) -> str:
+	"""A restore that did not run keeps the hold. A restore that ran lifts a deactivation, not a suspension."""
+	if hold == "Suspended" and job_status in ("Success", "Delivery Failure"):
+		return "Suspended"
+	if hold == "Inactive" and job_status == "Delivery Failure":
+		return "Inactive"
+	return {
 		"Pending": "Pending",
 		"Running": "Installing",
 		"Success": "Active",
 		"Failure": "Broken",
 		"Delivery Failure": "Active",
-	}[job.status]
+	}[job_status]
 
-	site_status = frappe.get_value("Site", job.site, "status")
-	if force or updated_status != site_status:
+
+def process_restore_job_update(job, force=False):
+	"""
+	force: force updates apps table sync
+	"""
+	site = Site("Site", job.site)
+	hold = site.get_restore_hold()
+	updated_status = get_status_after_restore(job.status, hold)
+
+	if force or updated_status != site.status:
 		if job.status == "Success":
 			apps_from_backup: list[str] = [line.split()[0] for line in job.output.splitlines() if line]
-			site = Site("Site", job.site)
 			is_unified_server = frappe.db.get_value("Server", site.server, "is_unified_server")
 			# Only noticed this on unified servers
 			if is_unified_server:
@@ -5015,9 +5599,12 @@ def process_restore_job_update(job, force=False):
 			site.db_set("creation_failed", None)
 			site.db_set("fatal_site_update", None)
 			site.db_set("database_name", None)
+			site.activate_after_restore()
 
 		elif job.status == "Failure":
 			frappe.db.set_value("Site", job.site, "creation_failed", frappe.utils.now())
+		if hold == "Suspended" and job.status in ("Success", "Failure", "Delivery Failure"):
+			site.keep_suspension_after_restore(restore_ran=job.status != "Delivery Failure")
 		frappe.db.set_value("Site", job.site, "status", updated_status)
 		create_site_status_update_webhook_event(job.site)
 		if job.status == "Success":
@@ -5608,6 +6195,72 @@ def suspend_sites_exceeding_disk_usage_for_last_14_days():
 			site.suspend(reason="Site Usage Exceeds Plan limits", skip_reload=True)
 
 
+def teams_with_sites_nearing_storage_limits(threshold: int) -> dict[str, list[frappe._dict]]:
+	"""Map each paying team to its live sites using `threshold`% or more of plan disk or database."""
+	free_teams = frappe.get_all("Team", filters={"free_account": True, "enabled": True}, pluck="name")
+	sites = frappe.get_all(
+		"Site",
+		filters={"status": ("in", ["Active", "Inactive"]), "free": False, "team": ("not in", free_teams)},
+		or_filters={"current_disk_usage": (">=", threshold), "current_database_usage": (">=", threshold)},
+		fields=["name", "team", "plan", "current_disk_usage", "current_database_usage"],
+	)
+	sites.sort(key=lambda s: max(s.current_disk_usage or 0, s.current_database_usage or 0), reverse=True)
+	teams: dict[str, list[frappe._dict]] = {}
+	for site in sites:
+		if site.team:
+			teams.setdefault(site.team, []).append(site)
+	return teams
+
+
+def notify_teams_nearing_storage_limits(
+	threshold: int = 100,
+	action_url: str = "https://cloud.frappe.io/dashboard",
+	duplicate_window_days: int = 3,
+	verbose: bool = False,
+):
+	"""Console-run: email paying teams whose sites use `threshold`% or more of plan disk or database.
+	A team already sent this notice within duplicate_window_days is skipped."""
+	args = {"threshold": threshold, "action_url": action_url}
+	teams = teams_with_sites_nearing_storage_limits(threshold)
+	if verbose:
+		print(f"Notifying {len(teams)} team(s) with sites at {threshold}% or more of their storage limits")
+	for team, sites in teams.items():
+		over_limit = any(
+			(s.current_disk_usage or 0) >= 100 or (s.current_database_usage or 0) >= 100 for s in sites
+		)
+		# Keyed on over_limit too, so a near-limit notice doesn't suppress the later over-limit one
+		message_id = notice_message_id("storage-limit-notice", team, {**args, "over_limit": over_limit})
+		duplicate = find_recent_notice_dispatch(message_id, duplicate_window_days)
+		if duplicate:
+			if verbose:
+				sent_on = frappe.utils.formatdate(duplicate.creation)
+				link = frappe.utils.get_url_to_form("Email Queue", duplicate.name)
+				print(f"  {team}: not sending this as already sent on ({sent_on}) [{link}]")
+			continue
+		recipients = get_communication_info("Email", "Site Activity", "Team", team)
+		if not recipients:
+			if verbose:
+				print(f"  skipped {team}: no recipients for {len(sites)} site(s)")
+			continue
+		noun = "sites" if len(sites) > 1 else "site"
+		subject = (
+			f"Action needed: your {noun} {'have' if len(sites) > 1 else 'has'} reached the plan's storage limit"
+			if over_limit
+			else f"Your {noun} {'are' if len(sites) > 1 else 'is'} close to the plan's storage limit"
+		)
+		frappe.sendmail(
+			recipients=recipients,
+			subject=subject,
+			template="sites_nearing_storage_limits",
+			args={**args, "sites": sites, "site_count": len(sites), "over_limit": over_limit},
+			reference_doctype="Team",
+			reference_name=team,
+			message_id=message_id,
+		)
+		if verbose:
+			print(f"  queued {team}: {len(sites)} site(s) -> {', '.join(recipients)}")
+
+
 def create_subscription_for_trial_sites():
 	# Get sites that are in "Site Created" status and has no entry in "Site Plan Change"
 	# For those sites, invoke "Create Subscription" that puts entry into "Site Plan Change" and "Subscription"
@@ -5622,6 +6275,7 @@ def create_subscription_for_trial_sites():
 		.left_join(ProductTrial)
 		.on(ProductTrialRequest.product_trial == ProductTrial.name)
 		.where(ProductTrialRequest.is_subscription_created == 0)
+		.where(ProductTrialRequest.site != "")
 		.where(SitePlanChange.name.isnull())
 		.where(ProductTrialRequest.status == "Site Created")
 		.limit(25)
@@ -5697,6 +6351,8 @@ def archive_creation_failed_sites():
 		["creation_failed", "!=", None],
 		["creation_failed", "<", creation_failure_retention_date],
 		["status", "=", "Broken"],
+		# archive_broken_standby_sites archives these without the backup that fails on them
+		["is_standby", "=", 0],
 	]
 
 	failed_sites = frappe.db.get_all("Site", filters=filters, fields=["name"], pluck="name")

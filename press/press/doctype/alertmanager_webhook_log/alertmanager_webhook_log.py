@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import frappe
 from frappe.core.utils import find
@@ -17,21 +17,27 @@ from frappe.utils.synchronization import filelock
 
 from press.exceptions import AlertRuleNotEnabled
 from press.press.doctype.incident.incident import (
+	DISK_FULL_ALERT,
 	INCIDENT_ALERT,
 	INCIDENT_SCOPE,
 	MIN_FIRING_INSTANCES,
 	MIN_FIRING_INSTANCES_FRACTION,
 	Incident,
 )
-from press.press.doctype.telegram_message.telegram_message import TelegramMessage
 from press.utils import log_error
+from press.utils.raven import send_raven_message
 
 if TYPE_CHECKING:
 	from press.press.doctype.prometheus_alert_rule.prometheus_alert_rule import (
 		PrometheusAlertRule,
 	)
 
-TELEGRAM_NOTIFICATION_TEMPLATE = """
+RAVEN_ALERTS_CHANNEL = "Frappe Cloud-alerts"
+# Alertmanager re-sends a firing alert every repeat interval (1h for this rule), so an
+# alert we haven't heard about in this long has either resolved or stopped being reported.
+DISK_FULL_ALERT_WINDOW_HOURS = 6
+
+NOTIFICATION_TEMPLATE = """
 *{{ status }}* - *{{ severity }}*: {{ rule.name }} on {{ combined_alerts }} instances
 
 {{ rule.description }}
@@ -108,7 +114,7 @@ class AlertmanagerWebhookLog(Document):
 		return self.parsed_group_labels.get(INCIDENT_SCOPE)
 
 	def after_insert(self):
-		if self.alert == INCIDENT_ALERT:
+		if self.alert in (INCIDENT_ALERT, DISK_FULL_ALERT):
 			enqueue_doc(
 				self.doctype,
 				self.name,
@@ -116,13 +122,12 @@ class AlertmanagerWebhookLog(Document):
 				enqueue_after_commit=True,
 			)
 		if not frappe.get_cached_value("Prometheus Alert Rule", self.alert, "silent"):
-			send_telegram_notifs = frappe.db.get_single_value("Press Settings", "send_telegram_notifications")
-			if send_telegram_notifs:
-				enqueue_doc(self.doctype, self.name, "send_telegram_notification", enqueue_after_commit=True)
-
 			send_email_notifs = frappe.db.get_single_value("Press Settings", "send_email_notifications")
 			if send_email_notifs:
 				enqueue_doc(self.doctype, self.name, "send_email_notification", enqueue_after_commit=True)
+
+			if frappe.get_cached_value("Prometheus Alert Rule", self.alert, "send_to_raven"):
+				enqueue_doc(self.doctype, self.name, "send_raven_notification", enqueue_after_commit=True)
 
 		if self.status == "Firing" and frappe.get_cached_value(
 			"Prometheus Alert Rule", self.alert, "press_job_type"
@@ -149,17 +154,11 @@ class AlertmanagerWebhookLog(Document):
 		return {}
 
 	def react(self):
-		for instance in self.get_instances_from_alerts_payload(self.payload):
+		for instance in instances_in_payload(self.payload):
 			reaction_job = self.react_for_instance(instance)
 			if reaction_job:
 				self.append("reaction_jobs", reaction_job)
 		self.save()
-
-	def get_instances_from_alerts_payload(self, payload: str) -> set[str]:
-		instances = []
-		payload = json.loads(payload)
-		instances.extend([alert["labels"]["instance"] for alert in payload["alerts"]])  # sites
-		return set(instances)
 
 	def get_labels_for_instance(self, instance: str) -> dict:
 		# Find first alert that matches the instance
@@ -169,7 +168,7 @@ class AlertmanagerWebhookLog(Document):
 			return alert["labels"]
 		return {}
 
-	def past_alert_instances(self, status: DF.Literal["Firing", "Resolved"]) -> set[str]:
+	def past_alert_instances(self, status: Literal["Firing", "Resolved"]) -> set[str]:
 		past_alerts = frappe.get_all(
 			self.doctype,
 			fields=["payload"],
@@ -187,9 +186,9 @@ class AlertmanagerWebhookLog(Document):
 			ignore_ifnull=True,
 		)  # get site down alerts grouped by benches
 
-		instances = []
+		instances: list[str] = []
 		for alert in past_alerts:
-			instances.extend(self.get_instances_from_alerts_payload(alert["payload"]))
+			instances.extend(instances_in_payload(alert["payload"]))
 		return set(instances)
 
 	@property
@@ -215,14 +214,22 @@ class AlertmanagerWebhookLog(Document):
 	def validate_and_create_incident(self):
 		if not frappe.db.get_single_value("Incident Settings", "enable_incident_detection"):
 			return
-		if not (self.alert == INCIDENT_ALERT and self.severity == "Critical" and self.status == "Firing"):
+		if not (self.severity == "Critical" and self.status == "Firing"):
 			return
-		cluster = frappe.get_value("Server", self.incident_scope, "cluster")
+		if self.alert == DISK_FULL_ALERT:
+			self.create_disk_full_incidents()
+		elif self.alert == INCIDENT_ALERT and not self.is_ignored_on(self.server) and self.is_enough_firing:
+			self.create_incident(self.server)
+
+	def create_disk_full_incidents(self):
+		for server in app_servers_of(instances_in_payload(self.payload)):
+			if frappe.db.get_value("Server", server, "public") and not self.is_ignored_on(server):
+				self.create_incident(server)
+
+	def is_ignored_on(self, server: str) -> bool:
+		cluster = frappe.get_value("Server", server, "cluster")
 		rule: PrometheusAlertRule = frappe.get_doc("Prometheus Alert Rule", self.alert)
-		if find(rule.ignore_on_clusters, lambda x: x.cluster == cluster):
-			return
-		if self.is_enough_firing:
-			self.create_incident()
+		return bool(find(rule.ignore_on_clusters, lambda x: x.cluster == cluster))
 
 	def get_repeat_interval(self):
 		repeat_interval = str(frappe.db.get_value("Prometheus Alert Rule", self.alert, "repeat_interval"))
@@ -230,7 +237,7 @@ class AlertmanagerWebhookLog(Document):
 		hours = repeat_interval.split("h")[0]  # only handles hours
 		return int(hours)
 
-	def generate_telegram_message(self):
+	def generate_message(self):
 		context = self.as_dict()
 		rule = frappe.get_doc("Prometheus Alert Rule", self.alert)
 
@@ -251,7 +258,7 @@ class AlertmanagerWebhookLog(Document):
 				instance["link"] = get_url_to_form(instance["doctype"], instance["name"])
 
 		context.update({"instances": self.instances, "labels": labels, "rule": rule})
-		return frappe.render_template(TELEGRAM_NOTIFICATION_TEMPLATE, context)
+		return frappe.render_template(NOTIFICATION_TEMPLATE, context)
 
 	def guess_doctype(self, name):
 		doctypes = [
@@ -273,12 +280,11 @@ class AlertmanagerWebhookLog(Document):
 				return doctype
 		return None
 
-	def send_telegram_notification(self):
-		message = self.generate_telegram_message()
-		TelegramMessage.enqueue(message=message, topic=self.severity)
+	def send_raven_notification(self):
+		send_raven_message(self.generate_message(), RAVEN_ALERTS_CHANNEL)
 
 	def send_email_notification(self):
-		message = self.generate_telegram_message()
+		message = self.generate_message()
 		recipient_emails = frappe.db.get_single_value("Press Settings", "email_recipients")
 		email_list = [email.strip() for email in recipient_emails.split(",")]
 		frappe.sendmail(
@@ -303,12 +309,11 @@ class AlertmanagerWebhookLog(Document):
 	def parsed_group_labels(self) -> dict:
 		return json.loads(self.group_labels)
 
-	def ongoing_incident_exists(self) -> bool:
+	def ongoing_incident_exists(self, server: str) -> bool:
 		ongoing_incident_status = frappe.db.get_value(
 			"Incident",
 			{
-				"alert": self.alert,
-				INCIDENT_SCOPE: self.incident_scope,
+				INCIDENT_SCOPE: server,  # one incident per server, so a full disk and the sites it takes down call once
 				"status": ("in", ["Validating", "Confirmed", "Acknowledged"]),
 			},
 			"status",
@@ -316,16 +321,62 @@ class AlertmanagerWebhookLog(Document):
 		)
 		return bool(ongoing_incident_status)
 
-	def create_incident(self):
+	def create_incident(self, server: str):
 		try:
-			with filelock(f"incident_creation_{self.server}"):
-				if self.ongoing_incident_exists():
+			with filelock(f"incident_creation_{server}"):
+				if self.ongoing_incident_exists(server):
 					return
 				incident: Incident = frappe.new_doc("Incident")
 				incident.alert = self.alert
-				incident.server = self.server
-				incident.cluster = self.cluster
+				incident.server = server
+				incident.cluster = frappe.db.get_value("Server", server, "cluster")
 				incident.save()
 				frappe.db.commit()  # commit inside filelock to avoid deadlock when inserting in gap
 		except Exception:
 			log_error("Incident creation failed")
+
+
+def instances_in_payload(payload: str) -> set[str]:
+	return {alert["labels"]["instance"] for alert in json.loads(payload)["alerts"]}
+
+
+def disk_full_servers() -> set[str]:
+	"""App servers whose disk is currently full, as of the alerts we've been sent.
+
+	Derived from the webhook log on every read instead of kept as state, so a
+	dropped resolved alert can't leave a server marked full forever.
+	"""
+	logs = frappe.get_all(
+		"Alertmanager Webhook Log",
+		filters={
+			"alert": DISK_FULL_ALERT,
+			"creation": (">", add_to_date(frappe.utils.now(), hours=-DISK_FULL_ALERT_WINDOW_HOURS)),
+		},
+		fields=["status", "payload"],
+		order_by="creation asc",
+	)
+
+	instances: set[str] = set()
+	for log in logs:
+		alerted = instances_in_payload(log.payload)
+		instances = instances | alerted if log.status == "Firing" else instances - alerted
+	return app_servers_of(instances)
+
+
+def app_servers_of(instances: set[str]) -> set[str]:
+	"""Sites live on app servers, so map database servers to the servers they serve.
+
+	A unified server is its own database server, so both matches are made in one
+	query to return it only once.
+	"""
+	if not instances:
+		return set()
+
+	names = list(instances)
+	return set(
+		frappe.get_all(
+			"Server",
+			or_filters={"name": ("in", names), "database_server": ("in", names)},
+			pluck="name",
+		)
+	)

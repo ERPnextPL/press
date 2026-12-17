@@ -10,6 +10,21 @@
 			:ctx_name="[$site?.doc?.name, $site?.doc.server, $site?.doc?.cluster]"
 		/>
 		<AlertBanner
+			v-if="$site?.doc?.is_server_disk_full"
+			class="col-span-1 lg:col-span-2"
+			type="error"
+			title="This site's server is out of disk space. The site may stop responding until space is freed up."
+		>
+			<Button
+				class="ml-auto min-w-[7rem]"
+				variant="outline"
+				link="https://docs.frappe.io/cloud/storage-addons"
+			>
+				More Info
+			</Button>
+		</AlertBanner>
+
+		<AlertBanner
 			v-if="$site?.doc?.creation_failed"
 			class="col-span-1 lg:col-span-2"
 			type="error"
@@ -20,7 +35,7 @@
 			v-if="$site?.doc?.status === 'Suspended' && $site?.doc?.suspension_reason"
 			class="col-span-1 lg:col-span-2"
 			type="error"
-			:title="`Suspension Reason : ${$site?.doc?.suspension_reason || 'Not Specified'}`"
+			:title="`Suspension Reason: ${$site?.doc?.suspension_reason || 'Not Specified'}`"
 		>
 			<Button
 				class="ml-auto min-w-[7rem]"
@@ -40,9 +55,31 @@
 			<Button
 				class="ml-auto min-w-[7rem]"
 				variant="outline"
+				:route="pruneLogsRoute"
+			>
+				Prune Logs
+			</Button>
+			<Button
+				class="ml-2 min-w-[7rem]"
+				variant="outline"
 				link="https://docs.frappe.io/cloud/faq/site#my-site-is-suspended-what-do-i-do"
 			>
 				More Info
+			</Button>
+		</AlertBanner>
+
+		<AlertBanner
+			v-else-if="isNearingDatabaseLimit"
+			class="col-span-1 lg:col-span-2"
+			type="warning"
+			:title="databaseLimitBannerTitle"
+		>
+			<Button
+				class="ml-auto min-w-[7rem]"
+				variant="outline"
+				:route="pruneLogsRoute"
+			>
+				Prune Logs
 			</Button>
 		</AlertBanner>
 
@@ -76,7 +113,7 @@
 				$site.doc.status !== 'Archived'
 			"
 			class="col-span-1 lg:col-span-2"
-			title="Your site is currently on a shared bench. Upgrade plan to enjoy <a href='https://frappecloud.com/shared-hosting#benches' class='underline' target='_blank'>more benefits</a>."
+			:title="sharedBenchBannerTitle"
 			:id="$site.name"
 			type="gray"
 		>
@@ -173,7 +210,13 @@
 						class="flex items-center justify-between text-base text-ink-gray-7"
 					>
 						<span>Compute</span>
-						<div class="h-7"></div>
+						<Tooltip text="How is Compute calculated?">
+							<Button
+								variant="ghost"
+								link="https://docs.frappe.io/cloud/billing/how-is-cpu-usage-compute-calculated-and-throttled"
+								icon="help-circle"
+							/>
+						</Tooltip>
 					</div>
 					<div class="mt-2">
 						<Progress
@@ -189,9 +232,7 @@
 								<div class="text-sm text-ink-gray-6">
 									{{ currentUsageLoading ? '—' : currentUsage.cpu }}
 									{{ $format.plural(currentUsage.cpu, 'hour', 'hours') }}
-									<template
-										v-if="currentPlan"
-									>
+									<template v-if="currentPlan">
 										of {{ currentPlan?.cpu_time_per_day }} hours
 									</template>
 								</div>
@@ -207,7 +248,7 @@
 							<div class="flex-grow">Object Storage</div>
 
 							<Tooltip
-								text="Includes private and public file uploads and backups"
+								text="Includes private and public file uploads. Backups are not counted"
 							>
 								<LucideHelpCircle class="inline size-4 ml-2" />
 							</Tooltip>
@@ -360,14 +401,17 @@ import { getCachedDocumentResource, Progress, Tooltip } from 'frappe-ui'
 import { defineAsyncComponent, h } from 'vue'
 import { toast } from 'vue-sonner'
 import InfoIcon from '~icons/lucide/info'
+import { getCheapestPrivateBenchPlan } from '../data/plans'
 import { renderDialog } from '../utils/components'
-import { trialDays } from '../utils/site'
+import { openInNewTab, trialDays } from '../utils/site'
 import { getToastErrorMessage } from '../utils/toast'
 import AlertBanner from './AlertBanner.vue'
 import BenchActionsDropdown from './BenchActionsDropdown.vue'
 import CustomAlerts from './CustomAlerts.vue'
 import DismissableBanner from './DismissableBanner.vue'
 import SiteDailyUsage from './SiteDailyUsage.vue'
+
+const DATABASE_USAGE_WARNING_THRESHOLD = 80
 
 export default {
 	name: 'SiteOverview',
@@ -386,6 +430,12 @@ export default {
 		}
 	},
 	mounted() {
+		// Watch from here: a `watch` option reads $resources before it exists and caches it as undefined
+		this.$watch(
+			() => this.isNearingDatabaseLimit,
+			(nearing) => nearing && this.$resources.prunableLogs.fetch(),
+			{ immediate: true },
+		)
 		if (this.$site?.doc?.status === 'Active') {
 			this.$site.isSetupWizardComplete.submit().then((res) => {
 				this.isSetupWizardComplete = res
@@ -424,15 +474,11 @@ export default {
 			return this.$format.bytes(v, 2, 2)
 		},
 		loginAsAdmin() {
-			this.$site.loginAsAdmin
-				.submit({ reason: '' })
-				.then((url) => window.open(url, '_blank'))
+			openInNewTab(this.$site.loginAsAdmin.submit({ reason: '' }))
 		},
 		loginAsTeam() {
 			if (this.$site.doc?.additional_system_user_created) {
-				this.$site.loginAsTeam
-					.submit({ reason: '' })
-					.then((url) => window.open(url, '_blank'))
+				openInNewTab(this.$site.loginAsTeam.submit({ reason: '' }))
 			} else {
 				this.loginAsAdmin()
 			}
@@ -475,6 +521,19 @@ export default {
 				auto: true,
 			}
 		},
+		prunableLogs() {
+			return {
+				url: 'press.api.client.run_doc_method',
+				makeParams() {
+					return {
+						dt: 'Site',
+						dn: this.site,
+						method: 'get_prunable_logs',
+					}
+				},
+				auto: false,
+			}
+		},
 		refreshDatabaseUsage() {
 			return {
 				url: 'press.api.client.run_doc_method',
@@ -507,6 +566,13 @@ export default {
 		},
 	},
 	computed: {
+		sharedBenchBannerTitle() {
+			const plan = getCheapestPrivateBenchPlan(this.$site.doc.server_provider)
+			const benefits = plan
+				? `Plans from ${this.$format.planTitle(plan)}/mo in this region allow a private bench`
+				: 'Upgrade plan to enjoy more benefits'
+			return `Your site is currently on a shared bench. ${benefits}. <a href='https://frappecloud.com/shared-hosting#benches' class='underline' target='_blank'>Learn more</a>.`
+		},
 		siteInformation() {
 			return [
 				{
@@ -595,6 +661,31 @@ export default {
 		},
 		currentUsageLoading() {
 			return this.$resources?.currentUsage?.loading ?? true
+		},
+		databaseUsagePercent() {
+			const limit = this.currentPlan?.max_database_usage
+			if (!limit || this.currentUsageLoading) return 0
+			return Math.round((this.currentUsage.database / limit) * 100)
+		},
+		isNearingDatabaseLimit() {
+			if (this.$site?.doc?.status !== 'Active') return false
+			if (this.$site?.doc?.is_dedicated_server) return false
+			return this.databaseUsagePercent >= DATABASE_USAGE_WARNING_THRESHOLD
+		},
+		databaseLimitBannerTitle() {
+			const logsSize =
+				this.$resources.prunableLogs?.data?.message?.total_size ?? 0
+			const logs = logsSize
+				? ` Old logs, such as document versions and error logs, take up ${this.$format.bytes(logsSize)} of it.`
+				: ''
+			return `Database usage is at ${this.databaseUsagePercent}% of this plan's limit.${logs} Prune old logs or upgrade the plan to stay within the limit.`
+		},
+		pruneLogsRoute() {
+			return {
+				name: 'Site Detail Actions',
+				params: { name: this.site },
+				query: { action: 'Prune old logs' },
+			}
 		},
 		$site() {
 			return getCachedDocumentResource('Site', this.site)

@@ -26,6 +26,7 @@ from press.press.doctype.bench.bench import (
 	StagingSite,
 	archive_obsolete_benches,
 	archive_obsolete_benches_for_server,
+	get_frappe_release_timestamp,
 	process_bench_queue,
 )
 from press.press.doctype.deploy_candidate_difference.test_deploy_candidate_difference import (
@@ -40,6 +41,7 @@ from press.press.doctype.site.test_site import create_test_bench, create_test_si
 from press.press.doctype.site_plan.test_site_plan import create_test_plan
 from press.press.doctype.site_update.test_site_update import create_test_site_update
 from press.press.doctype.subscription.test_subscription import create_test_subscription
+from press.press.doctype.team.test_team import create_test_press_admin_team
 from press.press.doctype.version_upgrade.test_version_upgrade import (
 	create_test_version_upgrade,
 )
@@ -84,6 +86,18 @@ class TestStagingSite(FrappeTestCase):
 class TestBench(FrappeTestCase):
 	def tearDown(self):
 		frappe.db.rollback()
+
+	def test_bench_name_gets_one_more_than_the_highest_numeric_suffix(self):
+		bench = create_test_bench()
+		for suffix in ("-9", "-10", "-x", "x-99"):
+			copy = frappe.copy_doc(bench)
+			copy.name = bench.name + suffix
+			copy.db_insert()
+
+		new_bench = frappe.copy_doc(bench)
+		new_bench.autoname()
+
+		self.assertEqual(new_bench.name, f"{bench.name}-11")
 
 	def _create_bench_with_n_sites_with_cpu_time(
 		self, n: int, x: float, bench: str | None = None, public_server: bool = False
@@ -430,6 +444,32 @@ class TestBench(FrappeTestCase):
 		self.assertGreater(bench1.gunicorn_workers, 2)
 		self.assertGreater(bench2.gunicorn_workers, 2)
 
+	def test_get_frappe_release_timestamp_returns_commit_time_of_deployed_frappe(self):
+		bench = create_test_bench()
+		release = frappe.db.get_value("Bench App", {"parent": bench.name, "app": "frappe"}, "release")
+		commit_time = frappe.utils.add_days(frappe.utils.now_datetime(), -45)
+		frappe.db.set_value("App Release", release, "timestamp", commit_time)
+
+		self.assertEqual(get_frappe_release_timestamp(bench.name), commit_time)
+
+	def test_get_frappe_release_timestamp_falls_back_to_when_the_release_was_recorded(self):
+		bench = create_test_bench()
+		release = frappe.db.get_value("Bench App", {"parent": bench.name, "app": "frappe"}, "release")
+		recorded_at = frappe.utils.add_days(frappe.utils.now_datetime(), -45)
+		frappe.db.set_value("App Release", release, "timestamp", None)
+		frappe.db.set_value("App Release", release, "creation", recorded_at)
+
+		self.assertEqual(get_frappe_release_timestamp(bench.name), recorded_at)
+
+	def test_get_frappe_release_timestamp_is_none_when_bench_app_has_no_release(self):
+		bench = create_test_bench()
+		frappe.db.set_value("Bench App", {"parent": bench.name, "app": "frappe"}, "release", None)
+
+		self.assertIsNone(get_frappe_release_timestamp(bench.name))
+
+	def test_get_frappe_release_timestamp_is_none_without_a_bench(self):
+		self.assertIsNone(get_frappe_release_timestamp(None))
+
 
 @patch("press.press.doctype.bench.bench.frappe.db.commit", new=MagicMock)
 @patch("press.press.doctype.server.server.frappe.db.commit", new=MagicMock)
@@ -702,6 +742,137 @@ class TestArchiveObsoleteBenches(FrappeTestCase):
 				str(e.exception),
 			)
 
+		self.assertEqual(site.status, "Active")
+
+	def _bench_with_a_recent_archive_failure(self) -> Bench:
+		with fake_agent_job("New Bench", "Success"):
+			group = create_test_release_group(apps=[create_test_app()], public=False)
+			bench = create_test_bench(group=group, creation=frappe.utils.add_days(None, -10))
+			poll_pending_jobs()
+
+		bench.db_set("last_archive_failure", frappe.utils.now_datetime())
+		bench.reload()
+		return bench
+
+	def test_archive_is_blocked_by_an_archive_failure_in_the_last_24_hours(self):
+		bench = self._bench_with_a_recent_archive_failure()
+
+		with self.assertRaises(ArchiveBenchError) as e:
+			bench.archive()
+		self.assertIn(
+			"A previous archive job executed in the last 24 hours has failed.",
+			str(e.exception),
+		)
+		bench.reload()
+		self.assertEqual(bench.status, "Active")
+
+	@patch("press.utils.jobs.stop_background_job", new=Mock(return_value=True))
+	def test_system_user_forces_the_archive_past_a_recent_archive_failure(self):
+		bench = self._bench_with_a_recent_archive_failure()
+
+		bench.archive(force=True)
+
+		bench.reload()
+		self.assertEqual(bench.status, "Pending")
+
+	def test_force_archive_is_ignored_for_a_user_who_is_not_a_system_user(self):
+		bench = self._bench_with_a_recent_archive_failure()
+		team = create_test_press_admin_team()
+		frappe.db.set_value("User", team.user, "user_type", "Website User")
+		frappe.clear_cache(doctype="User")
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user(team.user)
+
+		with self.assertRaises(ArchiveBenchError) as e:
+			bench.archive(force=True)
+		self.assertIn(
+			"A previous archive job executed in the last 24 hours has failed.",
+			str(e.exception),
+		)
+
+	def _group_with_a_scheduled_version_upgrade(self) -> tuple[Bench, Bench]:
+		"""Two benches of one group on one server, with an upgrade scheduled to it.
+
+		Returns the old bench and the newest one, which is where the upgrade lands.
+		"""
+		group = create_test_release_group(apps=[create_test_app()], public=False)
+		with fake_agent_job("New Bench", "Success"):
+			old_bench = create_test_bench(group=group, creation=frappe.utils.add_days(None, -10))
+			poll_pending_jobs()
+
+		with fake_agent_job("New Bench", "Success"):
+			new_bench = create_test_bench(group=group, server=old_bench.server)
+			source_bench = create_test_bench(server=old_bench.server)  # same server, other group
+			poll_pending_jobs()
+
+		site = create_test_site(bench=source_bench.name, fake_agent_jobs=True)
+		group.append("servers", {"server": old_bench.server, "default": False})
+		group.save()
+		create_test_version_upgrade(site.name, group.name)
+		return old_bench, new_bench
+
+	@patch("press.utils.jobs.stop_background_job", new=Mock(return_value=True))
+	def test_force_archive_ignores_a_version_upgrade_landing_on_another_bench(self):
+		"""The upgrade query matches the group and the server, not the bench."""
+		old_bench, _ = self._group_with_a_scheduled_version_upgrade()
+
+		with self.assertRaises(ArchiveBenchError) as e:
+			old_bench.archive()
+		self.assertIn("Version upgrade is in progress.", str(e.exception))
+
+		old_bench.archive(force=True)
+
+		old_bench.reload()
+		self.assertEqual(old_bench.status, "Pending")
+
+	def test_force_archive_does_not_drop_the_bench_a_version_upgrade_will_land_on(self):
+		"""The upgrade takes the newest active bench of the group, so it cannot go."""
+		_, new_bench = self._group_with_a_scheduled_version_upgrade()
+
+		with self.assertRaises(ArchiveBenchError) as e:
+			new_bench.archive(force=True)
+		self.assertIn("Version upgrade is in progress.", str(e.exception))
+		new_bench.reload()
+		self.assertEqual(new_bench.status, "Active")
+
+	def test_force_archive_does_not_drop_a_bench_a_site_is_migrating_to(self):
+		"""The site still points at its source bench, so the site check cannot see it."""
+		bench = self._bench_with_a_recent_archive_failure()
+		with fake_agent_job("New Bench", "Success"):
+			source_bench = create_test_bench()
+			poll_pending_jobs()
+		site = create_test_site(bench=source_bench.name, fake_agent_jobs=True)
+		frappe.get_doc(
+			{
+				"doctype": "Site Migration",
+				"site": site.name,
+				"destination_bench": bench.name,
+				"scheduled_time": frappe.utils.add_days(None, 1),
+			}
+		).insert()
+
+		with self.assertRaises(ArchiveBenchError) as e:
+			bench.archive(force=True)
+		self.assertIn(
+			f"There are pending site migrations on bench {bench.name}.",
+			str(e.exception),
+		)
+		bench.reload()
+		self.assertEqual(bench.status, "Active")
+
+	@patch("press.press.doctype.bench.bench.frappe.enqueue", new=foreground_enqueue)
+	def test_force_archive_does_not_drop_a_bench_that_still_has_sites(self):
+		bench = self._bench_with_a_recent_archive_failure()
+		site = create_test_site(bench=bench.name, fake_agent_jobs=True)
+
+		with self.assertRaises(ArchiveBenchError) as e:
+			bench.archive(force=True)
+		self.assertIn(
+			"Cannot archive bench due to unarchived sites on bench.",
+			str(e.exception),
+		)
+
+		site.reload()
 		self.assertEqual(site.status, "Active")
 
 	def test_if_any_ongoing_jobs_are_running_on_bench(self):
@@ -1013,3 +1184,42 @@ class TestArchiveObsoleteBenches(FrappeTestCase):
 				)
 
 			self.assertEqual(len(started_bench_execution), 5 + (i * 5))
+
+
+class TestServerLogName(FrappeTestCase):
+	@patch("press.press.doctype.site.site.Agent")
+	@patch("press.press.doctype.bench.bench.Agent")
+	def test_a_log_name_that_is_not_a_file_name_is_refused(self, bench_agent, site_agent):
+		from press.press.doctype.site.site import Site
+
+		doc = frappe._dict(server="f1.example.com", bench="bench-0001", name="a.example.com")
+		methods = (
+			Site.get_server_log,
+			Site.get_server_log_for_log_browser,
+			Bench.get_server_log,
+			Bench.get_server_log_for_log_browser,
+		)
+		names = ("../../b.example.com/x.log", "..", "a/b.log", "..%2fx.log", ".hidden", "", None, "x.log?y=1")
+		for method in methods:
+			for name in names:
+				with (
+					self.subTest(method=method.__qualname__, name=name),
+					self.assertRaises(frappe.ValidationError),
+				):
+					method(doc, name)
+		bench_agent.assert_not_called()
+		site_agent.assert_not_called()
+
+	@patch("press.press.doctype.site.site.Agent")
+	@patch("press.press.doctype.bench.bench.Agent")
+	def test_a_log_file_name_still_reaches_the_agent(self, bench_agent, site_agent):
+		from press.press.doctype.site.site import Site
+
+		doc = frappe._dict(server="f1.example.com", bench="bench-0001", name="a.example.com")
+		for name in ("frappe.log", "worker.error.log.1", "monitor.json", "redis-cache.log"):
+			Site.get_server_log(doc, name)
+			Bench.get_server_log(doc, name)
+		site_agent.return_value.get.assert_called_with(
+			"benches/bench-0001/sites/a.example.com/logs/redis-cache.log"
+		)
+		bench_agent.return_value.get.assert_called_with("benches/a.example.com/logs/redis-cache.log")

@@ -402,6 +402,12 @@
 								</div>
 							</div>
 
+							<AlertBanner
+								v-if="onSharedInstance"
+								type="warning"
+								title="A shared instance can have variable performance, and we give only limited support for it. We do not recommend it for production workloads. <a href='https://docs.frappe.io/cloud/servers/instance-types#limited-support' target='_blank' style='font-weight: bold; text-decoration: underline;'>Read what this means</a>."
+							/>
+
 							<!-- App Server Plans -->
 							<div v-if="appServerPlanType" class="mt-2 space-y-2">
 								<ServerPlansCards
@@ -610,6 +616,21 @@
 							</li>
 						</ul>
 					</div>
+				</div>
+
+				<div class="flex flex-col space-y-2" v-if="showSharedServerOption">
+					<h2 class="text-base font-semibold">Shared Server</h2>
+					<FormControl
+						type="checkbox"
+						v-model="createSharedServer"
+						label="Create as a shared server"
+					/>
+					<p
+						v-if="serverProvider === 'Hetzner'"
+						class="ml-6 text-sm text-ink-gray-6"
+					>
+						Adds a 250 GB temporary volume for Docker on the app server.
+					</p>
 				</div>
 
 				<!-- Mobile only Summary -->
@@ -995,6 +1016,7 @@ import ClickToCopy from '../components/ClickToCopyField.vue'
 import Header from '../components/Header.vue'
 import ServerPlansCards from '../components/server/ServerPlansCards.vue'
 import { DashboardError } from '../utils/error'
+import { isSharedPlanType } from '../utils/serverPlanType'
 
 export default {
 	components: {
@@ -1021,6 +1043,7 @@ export default {
 			dbServerPlanType: '',
 			serverEnabled: true,
 			enableAutoAddStorage: false,
+			createSharedServer: false,
 			agreedToRegionConsent: false,
 			unifiedServer: false,
 			avoidAutoResetPlanSelection: false,
@@ -1477,6 +1500,16 @@ export default {
 					(this.unifiedServer ? plan.allow_unified_server : true),
 			)
 		},
+		onSharedInstance() {
+			if (this.serverProvider !== 'Hetzner') return false
+			return [...this.availableAppPlanTypes, ...this.availableDbPlanTypes].some(
+				(planType) =>
+					isSharedPlanType(planType.title) &&
+					[this.appServerPlanType, this.dbServerPlanType].includes(
+						planType.name,
+					),
+			)
+		},
 		availableAppPlanTypes() {
 			if (!this.selectedCluster || !this.options?.plan_types) return []
 
@@ -1582,6 +1615,14 @@ export default {
 					(this.unifiedServer ? p.allow_unified_server : true)
 				)
 			})
+		},
+		showSharedServerOption() {
+			return (
+				this.$session.isSystemUser &&
+				this.serverType === 'dedicated' &&
+				this.serverProvider &&
+				!this.unifiedServer
+			)
 		},
 		showAutoAddStorageOption() {
 			return (
@@ -1727,6 +1768,7 @@ export default {
 							app_plan: this.appServerPlan?.name,
 							db_plan: this.dbServerPlan?.name,
 							auto_increase_storage: this.enableAutoAddStorage,
+							public: this.showSharedServerOption && this.createSharedServer,
 						},
 					})
 				}

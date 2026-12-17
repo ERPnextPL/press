@@ -52,7 +52,6 @@
 		"column_break_yb8y",
 		"frappe_version",
 		"section_break_33uh",
-		"apps",
 		"sites",
 		"system_information_tab",
 		"application_server_section",
@@ -154,12 +153,6 @@
 			"fieldtype": "Data",
 			"label": "Frappe Version",
 			"read_only": 1
-		},
-		{
-			"fieldname": "apps",
-			"fieldtype": "Table",
-			"label": "Apps",
-			"options": "Site Analytics App"
 		},
 		{ "fieldname": "section_break_33uh", "fieldtype": "Section Break" },
 		{
@@ -391,7 +384,7 @@
 		}
 	],
 	"links": [],
-	"modified": "2024-05-29 11:41:41.304954",
+	"modified": "2026-12-15 12:00:00.000000",
 	"modified_by": "Administrator",
 	"module": "Press",
 	"name": "Self Hosted Server",
@@ -409,7 +402,26 @@
 			"share": 1,
 			"write": 1
 		},
-		{ "create": 1, "read": 1, "role": "Press User", "write": 1 }
+		{ "create": 1, "read": 1, "role": "Press User", "write": 1 },
+		{
+			"create": 1,
+			"delete": 1,
+			"email": 1,
+			"export": 1,
+			"print": 1,
+			"read": 1,
+			"report": 1,
+			"role": "Press Infrastructure Manager",
+			"share": 1,
+			"write": 1
+		},
+		{
+			"export": 1,
+			"print": 1,
+			"read": 1,
+			"report": 1,
+			"role": "Press Infrastructure Reader"
+		}
 	],
 	"sort_field": "modified",
 	"sort_order": "DESC",

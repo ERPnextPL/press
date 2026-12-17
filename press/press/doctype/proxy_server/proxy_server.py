@@ -7,6 +7,7 @@ import json
 import frappe
 from frappe.utils import unique
 
+from press.access.staff_roles import safe_for_readers
 from press.press.doctype.server.server import BaseServer
 from press.runner import Ansible
 from press.security import fail2ban
@@ -56,6 +57,7 @@ class ProxyServer(BaseServer):
 		is_static_ip: DF.Check
 		is_wazuh_agent_installed: DF.Check
 		wazuh_agent_status: DF.Data | None
+		wazuh_install_last_attempt: DF.Datetime | None
 		is_wireguard_setup: DF.Check
 		mem_limits: DF.Code | None
 		plan: DF.Link | None
@@ -68,7 +70,6 @@ class ProxyServer(BaseServer):
 			"Generic", "Scaleway", "AWS EC2", "OCI", "Hetzner", "Vodacom", "DigitalOcean", "Frappe Compute"
 		]
 		proxysql_admin_password: DF.Password | None
-		proxysql_monitor_password: DF.Password | None
 		public: DF.Check
 		root_public_key: DF.Code | None
 		self_hosted_server_domain: DF.Data | None
@@ -141,6 +142,7 @@ class ProxyServer(BaseServer):
 				user=self.ssh_user or "root",
 				port=self.ssh_port or 22,
 				variables={
+					"fail2ban_ignore_ips": fail2ban.ignore_ips(),
 					"server": self.name,
 					"workers": 1,
 					"domain": self.domain,
@@ -223,95 +225,17 @@ class ProxyServer(BaseServer):
 			log_error("SSH Proxy Setup Exception", server=self.as_dict())
 
 	@frappe.whitelist()
-	def setup_fail2ban(self):
-		frappe.enqueue_doc(
-			self.doctype,
-			self.name,
-			"_setup_fail2ban",
-			queue="long",
-			timeout=1200,
-		)
-		self.status = "Installing"
-		self.save()
-
-	def _setup_fail2ban(self):
-		try:
-			ansible = Ansible(
-				playbook="fail2ban.yml",
-				server=self,
-				user=self._ssh_user(),
-				port=self._ssh_port(),
-				variables={
-					"ignore_ips": fail2ban.ignore_ips(),
-				},
-			)
-			play = ansible.run()
-			self.reload()
-			if play.status == "Success":
-				self.status = "Active"
-			else:
-				self.status = "Broken"
-		except Exception:
-			self.status = "Broken"
-			log_error("Fail2ban Setup Exception", server=self.as_dict())
-		self.save()
-
-	@frappe.whitelist()
-	def remove_fail2ban(self):
-		frappe.enqueue_doc(
-			self.doctype,
-			self.name,
-			"_remove_fail2ban",
-			queue="long",
-			timeout=1200,
-		)
-		self.status = "Installing"
-		self.save()
-
-	def _remove_fail2ban(self):
-		try:
-			ansible = Ansible(
-				playbook="fail2ban_remove.yml",
-				server=self,
-				user=self._ssh_user(),
-				port=self._ssh_port(),
-			)
-			play = ansible.run()
-			self.reload()
-			if play.status == "Success":
-				self.status = "Active"
-			else:
-				self.status = "Broken"
-		except Exception:
-			self.status = "Broken"
-			log_error("Fail2ban Setup Exception", server=self.as_dict())
-		self.save()
-
-	@frappe.whitelist()
 	def setup_proxysql(self):
 		frappe.enqueue_doc(self.doctype, self.name, "_setup_proxysql", queue="long", timeout=1200)
 
 	def _setup_proxysql(self):
 		try:
-			default_hostgroup = (
-				frappe.get_all(
-					"Database Server",
-					"MIN(server_id)",
-					{"status": "Active", "cluster": self.cluster},
-					as_list=True,
-				)[0][0]
-				or 0
-			)
 			ansible = Ansible(
 				playbook="proxysql.yml",
 				server=self,
 				user=self._ssh_user(),
 				port=self._ssh_port(),
-				variables={
-					"server": self.name,
-					"proxysql_admin_password": self.get_password("proxysql_admin_password"),
-					"default_hostgroup": default_hostgroup,
-				},
+				variables=self.get_proxysql_monitor_variables(),
 			)
 			play = ansible.run()
 			if play.status == "Success":
@@ -420,26 +344,41 @@ class ProxyServer(BaseServer):
 
 	def _setup_proxysql_monitor(self):
 		try:
-			default_hostgroup = frappe.get_all(
-				"Database Server",
-				"MIN(server_id)",
-				{"status": "Active", "cluster": self.cluster},
-				as_list=True,
-			)[0][0]
 			ansible = Ansible(
 				playbook="proxysql_monitor.yml",
 				server=self,
 				user=self._ssh_user(),
 				port=self._ssh_port(),
-				variables={
-					"server": self.name,
-					"proxysql_admin_password": self.get_password("proxysql_admin_password"),
-					"default_hostgroup": default_hostgroup,
-				},
+				variables=self.get_proxysql_monitor_variables(),
 			)
 			ansible.run()
 		except Exception:
 			log_error("ProxySQL Monitor Setup Exception", server=self.as_dict())
+
+	def get_proxysql_monitor_variables(self) -> dict:
+		"""ProxySQL health checks and the exporter both log in to MariaDB as the monitor user."""
+		variables = {
+			"proxysql_admin_password": self.get_password("proxysql_admin_password"),
+			"mariadb_monitor_password": frappe.get_doc("Cluster", self.cluster).get_password(
+				"mariadb_monitor_password"
+			),
+		}
+		# Without these, proxysql.yml skips the exporter and proxysql_monitor.yml fails
+		if database_server := self.get_monitored_database_server():
+			variables["database_server_private_ip"] = database_server.private_ip
+			variables["database_server_port"] = database_server.db_port or 3306
+		return variables
+
+	def get_monitored_database_server(self) -> frappe._dict | None:
+		"""The exporter connects straight to the first active database server of the cluster."""
+		database_servers = frappe.get_all(
+			"Database Server",
+			filters={"status": "Active", "cluster": self.cluster},
+			fields=["private_ip", "db_port"],
+			order_by="server_id asc",
+			limit=1,
+		)
+		return database_servers[0] if database_servers else None
 
 	@frappe.whitelist()
 	def setup_wireguard(self):
@@ -568,6 +507,7 @@ class ProxyServer(BaseServer):
 		return "Added a dashboard banner and queued reduction of dns record ttl on sites"
 
 	@frappe.whitelist()
+	@safe_for_readers
 	def get_memory_limits(self):
 		if self.mem_limits:
 			return json.loads(self.mem_limits)

@@ -9,7 +9,7 @@ import re
 import socket
 import ssl
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, overload
@@ -29,6 +29,8 @@ from frappe.query_builder.functions import Count
 from frappe.utils import get_datetime, get_system_timezone
 from frappe.utils.caching import redis_cache, site_cache
 
+from press.guards import mfa
+from press.utils import ssrf
 from press.utils.email_validator import validate_email
 
 if TYPE_CHECKING:
@@ -108,20 +110,7 @@ def get_current_team(get_doc=False) -> Team | str:
 		frappe.throw("Not Permitted", frappe.AuthenticationError)
 
 	if not hasattr(frappe.local, "request"):
-		# if this is not a request, send the current user as default team
-		# always use parent_team for background jobs
-		return (
-			frappe.get_doc(
-				"Team",
-				{"user": frappe.session.user, "enabled": 1, "parent_team": ("is", "not set")},
-			)
-			if get_doc
-			else frappe.get_value(
-				"Team",
-				{"user": frappe.session.user, "enabled": 1, "parent_team": ("is", "not set")},
-				"name",
-			)
-		)
+		return get_job_team(get_doc)
 
 	system_user = frappe.session.data.user_type == "System User"
 
@@ -133,11 +122,9 @@ def get_current_team(get_doc=False) -> Team | str:
 
 	if not team and has_role("Press User") and frappe.db.exists("Team", {"user": frappe.session.user}):
 		# if user has_role of Press User then just return current user as default team
-		return (
-			frappe.get_doc("Team", {"user": frappe.session.user, "enabled": 1})
-			if get_doc
-			else frappe.get_value("Team", {"user": frappe.session.user, "enabled": 1}, "name")
-		)
+		team = frappe.get_value("Team", {"user": frappe.session.user, "enabled": 1}, "name")
+		mfa.ensure_for_team(team)
+		return frappe.get_doc("Team", {"user": frappe.session.user, "enabled": 1}) if get_doc else team
 
 	# if team is not passed via header, get the default team for user
 	team = team if team else get_default_team_for_user(frappe.session.user)
@@ -155,10 +142,21 @@ def get_current_team(get_doc=False) -> Team | str:
 	if not system_user and not frappe.db.exists("Team", {"name": team, "enabled": 1}):
 		frappe.throw("Invalid Team", frappe.AuthenticationError)
 
+	mfa.ensure_for_team(team)
+
 	if get_doc:
 		return frappe.get_doc("Team", team)
 
 	return team
+
+
+def get_job_team(get_doc=False) -> Team | str:
+	# A job that works in another team sets it, as Troubleshoot's reply job does
+	if job_team := getattr(frappe.local, "_current_team", None):
+		return job_team if get_doc else job_team.name
+	# Else the user's own team, always the parent team
+	own_team = {"user": frappe.session.user, "enabled": 1, "parent_team": ("is", "not set")}
+	return frappe.get_doc("Team", own_team) if get_doc else frappe.get_value("Team", own_team, "name")
 
 
 def _get_current_team():
@@ -198,6 +196,9 @@ def is_admin_user(team: str) -> bool:
 
 
 def _system_user():
+	# Staff in a team's context, like Troubleshoot, see only what that team sees
+	if frappe.flags.in_team_context:
+		return False
 	return frappe.get_cached_value("User", frappe.session.user, "user_type") == "System User"
 
 
@@ -246,23 +247,14 @@ def get_disabled_team_of_user(user):
 	return frappe.db.get_value("Team", own_account | {"enabled": 0}, "name")
 
 
-def chat_enabled():
-	if frappe.session.user == "Guest":
+def chat_enabled(team: str | None) -> bool:
+	# Takes the team from the dashboard boot. get_current_team would refuse a member
+	# without 2FA and stop the boot before the "Enable 2FA" page loads.
+	if not team or not frappe.db.get_single_value("Press Settings", "enable_chat"):
 		return False
 
-	if not frappe.db.get_single_value("Press Settings", "enable_chat"):
-		return False
-
-	current_team_doc = get_current_team(get_doc=True)
-
-	if not current_team_doc:
-		return False
-
-	date_diff = frappe.utils.data.get_datetime() - current_team_doc.creation
-
-	if date_diff < timedelta(days=90):
-		return True
-	return False
+	creation = frappe.db.get_value("Team", team, "creation")
+	return frappe.utils.data.get_datetime() - creation < timedelta(days=90)
 
 
 def get_chat_bubble_config():
@@ -348,13 +340,13 @@ def cache(seconds: int, maxsize: int = 128, typed: bool = False):
 	def wrapper_cache(func):
 		func = functools.lru_cache(maxsize=maxsize, typed=typed)(func)
 		func.delta = timedelta(seconds=seconds)
-		func.expiration = datetime.utcnow() + func.delta
+		func.expiration = datetime.now(timezone.utc) + func.delta
 
 		@functools.wraps(func)
 		def wrapped_func(*args, **kwargs):
-			if datetime.utcnow() >= func.expiration:
+			if datetime.now(timezone.utc) >= func.expiration:
 				func.cache_clear()
-				func.expiration = datetime.utcnow() + func.delta
+				func.expiration = datetime.now(timezone.utc) + func.delta
 
 			return func(*args, **kwargs)
 
@@ -427,24 +419,21 @@ class RemoteFrappeSite:
 
 	def _validate_frappe_site(self):
 		"""Validates if Frappe Site and sets RemoteBackupRetrieval.site"""
-		res = requests.get(f"{self.user_site}/api/method/frappe.ping", timeout=(5, 10))
+		res = ssrf.get(f"{self.user_site}/api/method/frappe.ping")
 
-		if not res.ok:
+		if not res.ok or res.json().get("message") != "pong":
 			frappe.throw(
 				"The Frappe site is invalid or unreachable. Please check the site URL and try again."
 			)
 
-		if res.json().get("message") == "pong":
-			# Get final redirect URL
-			url = res.url.split("/api/method")[0]
-			self._site = url
+		# Get final redirect URL
+		self._site = res.url.split("/api/method")[0]
 
 	def _validate_user_permissions(self):
 		"""Validates user permssions on Frappe Site and sets RemoteBackupRetrieval.user_sid"""
-		response = requests.post(
+		response = ssrf.post(
 			f"{self.site}/api/method/login",
 			data={"usr": self.user_login, "pwd": self.password_login},
-			timeout=(5, 10),
 		)
 		if not response.ok:
 			if response.status_code == 401:
@@ -466,10 +455,7 @@ class RemoteFrappeSite:
 			error_msg = "Insufficient Permissions"
 		else:
 			side = "Client" if 400 <= response.status_code < 500 else "Server"
-			error_msg = (
-				f"{side} Error occurred: {response.status_code} {response.raw.reason}"
-				f" received from {self.site}"
-			)
+			error_msg = f"{side} Error occurred while fetching backups from the site."
 		frappe.throw(error_msg)
 
 	def get_backups(self):
@@ -482,10 +468,9 @@ class RemoteFrappeSite:
 	def _create_fetch_backups_request(self):
 		headers = {"Accept": "application/json", "Content-Type": "application/json"}
 		suffix = f"?sid={self.user_sid}" if self.user_sid else ""
-		res = requests.get(
+		res = ssrf.get(
 			f"{self.site}/api/method/frappe.utils.backups.fetch_latest_backups{suffix}",
 			headers=headers,
-			timeout=(5, 10),
 		)
 		if not res.ok:
 			self._handle_backups_retrieval_failure(res)
@@ -556,12 +541,14 @@ def human_readable(num: int | float) -> str:
 
 
 def is_json(string):
-	if isinstance(string, str):
-		string = string.strip()
-		return string.startswith("{") and string.endswith("}")
 	if isinstance(string, (dict, list)):
 		return True
-	return None
+	if not isinstance(string, str):
+		return None
+	try:
+		return isinstance(json.loads(string), dict)
+	except ValueError:
+		return False
 
 
 def is_list(string):

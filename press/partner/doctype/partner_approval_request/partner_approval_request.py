@@ -6,6 +6,7 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import get_url
 
+from press.access.staff_roles import needs_staff_role
 from press.api.client import dashboard_whitelist
 
 
@@ -58,6 +59,7 @@ class PartnerApprovalRequest(Document):
 				customer.save(ignore_permissions=True)
 
 	@dashboard_whitelist()
+	@needs_staff_role("Partner Manager")
 	def approve_partner_request(self):
 		if self.status == "Pending":
 			self.approved_by_partner = True
@@ -71,7 +73,14 @@ class PartnerApprovalRequest(Document):
 
 		client = get_frappe_io_connection()
 		email = frappe.db.get_value("Team", self.partner, "partner_email")
-		partner_manager = client.get_value("Partner", "success_manager", {"email": email})
+		partner_manager = client.get_api(
+			"frappe.client.get_value",
+			{
+				"doctype": "Partner",
+				"fieldname": "success_manager",
+				"filters": frappe.as_json({"email": email}),
+			},
+		)
 		if not partner_manager:
 			frappe.throw("Failed to create approval request. Please contact support.")
 		customer = frappe.db.get_value("Team", self.requested_by, "user")

@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { ref, reactive, computed } from 'vue'
-import { Dialog, TextInput, Button, Checkbox, createResource } from 'frappe-ui'
+import { Button, Checkbox, createResource, Dialog, TextInput } from 'frappe-ui'
+import { computed, onMounted, reactive, ref } from 'vue'
+import SitePlansCards from '@/components/SitePlansCards.vue'
+import { fetchPlans } from '@/data/plans'
 import router from '@/router'
 
 interface Props {
 	bench: any
+	server?: any
 }
 
 const show = ref(true)
@@ -15,9 +18,12 @@ const addedApps = reactive<any[]>([])
 const siteOptions = ref<any>({})
 const emit = defineEmits<{ siteCreated: [] }>()
 const formType = ref('addApps')
+const plan = ref<any>(null)
+
+onMounted(fetchPlans)
 
 const handleAppSelection = (cond: boolean, app: any) => {
-  if (cond && !addedApps.includes(app)) addedApps.push(app)
+	if (cond && !addedApps.includes(app)) addedApps.push(app)
 	else addedApps.splice(addedApps.indexOf(app), 1)
 }
 
@@ -30,6 +36,7 @@ const installableApps = createResource({
 	transform(data: any) {
 		const version = data.versions?.[0]
 		siteOptions.value = {
+			version: version?.name,
 			domain: data.domain,
 			group: version?.group?.name,
 			cluster: version?.group?.clusters?.[0]?.name,
@@ -64,6 +71,16 @@ const filteredApps = computed(() => {
 	)
 })
 
+// A server pins the site only together with its own cluster: `set_bench_for_server()`
+// picks the group's bench on that server and rejects a cluster that isn't that
+// bench's own. So take both from the caller or neither — pairing a server with
+// the group's first cluster is what sent sites to the wrong one.
+const placement = computed(() => {
+	const { name, cluster } = props.server ?? {}
+	if (name && cluster) return { server: name, cluster }
+	return { cluster: siteOptions.value.cluster }
+})
+
 const newSite = createResource({
 	url: 'press.api.client.insert',
 	onSuccess(site: any) {
@@ -73,15 +90,22 @@ const newSite = createResource({
 	},
 })
 
+const next = () => {
+	if (formType.value == 'addApps') formType.value = 'siteInput'
+	else if (formType.value == 'siteInput') formType.value = 'plan'
+	else submitForm()
+}
+
 const submitForm = () => {
 	newSite.submit({
 		doc: {
 			doctype: 'Site',
 			subdomain: subdomain.value,
 			apps: [{ app: 'frappe' }, ...addedApps.map((x: any) => ({ app: x.app }))],
-			cluster: siteOptions.value.cluster,
+			...placement.value,
 			group: siteOptions.value.group,
 			domain: siteOptions.value.domain,
+			subscription_plan: plan.value?.name,
 		},
 	})
 }
@@ -142,6 +166,20 @@ const submitForm = () => {
 				</div>
 			</template>
 
+			<template v-else-if="formType == 'plan'">
+				<div class="mb-3 font-medium">Select a plan</div>
+
+				<SitePlansCards
+					v-model="plan"
+					:isPrivateBenchSite="true"
+					:selectedCluster="placement.cluster"
+					:selectedApps="addedApps"
+					:selectedVersion="siteOptions.version"
+				/>
+
+				<ErrorMessage :message="newSite.error" class="mt-2" />
+			</template>
+
 			<template v-else>
 				<label> Name your new site </label>
 				<TextInput
@@ -184,7 +222,11 @@ const submitForm = () => {
 					Looking for Marketplace Apps?
 				</a>
 
-				<Button v-else variant="ghost" @click="formType = 'addApps'">
+				<Button
+					v-else
+					variant="ghost"
+					@click="formType = formType == 'plan' ? 'siteInput' : 'addApps'"
+				>
 					<template #prefix>
 						<LucideChevronLeft class="size-4" />
 					</template>
@@ -195,13 +237,11 @@ const submitForm = () => {
 
 				<Button
 					variant="solid"
-					@click="() => {
-               if(formType == 'addApps') formType = 'siteInput'
-               else submitForm()
-            }"
+					:disabled="formType == 'plan' && !plan"
 					:loading="newSite.loading"
+					@click="next"
 				>
-					{{ formType == 'addApps' ? 'Next' : 'Add and deploy site' }}
+					{{ formType == 'plan' ? 'Add and deploy site' : 'Next' }}
 				</Button>
 			</div>
 		</template>

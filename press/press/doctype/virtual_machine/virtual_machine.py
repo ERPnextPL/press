@@ -42,6 +42,8 @@ from oci.core.models import (
 )
 from oci.exceptions import TransientServiceError
 
+from press.access.server_console import check_console_access, check_console_role, has_system_manager_role
+from press.access.staff_roles import needs_staff_role, safe_for_readers
 from press.frappe_compute_client.client import Client as FrappeComputeClient
 from press.overrides import get_permission_query_conditions_for_doctype
 from press.press.doctype.server_activity.server_activity import log_server_activity
@@ -102,7 +104,6 @@ class VirtualMachine(Document):
 	if TYPE_CHECKING:
 		from frappe.types import DF
 
-		from press.press.doctype.cluster.cluster import Cluster
 		from press.press.doctype.virtual_machine_temporary_volume.virtual_machine_temporary_volume import (
 			VirtualMachineTemporaryVolume,
 		)
@@ -138,6 +139,7 @@ class VirtualMachine(Document):
 		security_group_id: DF.Data | None
 		series: DF.Literal["n", "f", "m", "c", "p", "e", "r", "u", "t", "nfs", "fs", "nat"]
 		skip_automated_snapshot: DF.Check
+		skip_sync: DF.Check
 		ssh_key: DF.Link
 		status: DF.Literal["Draft", "Pending", "Running", "Stopped", "Terminated"]
 		subnet_cidr_block: DF.Data | None
@@ -839,6 +841,7 @@ class VirtualMachine(Document):
 				"ansible_memtotal_mb": memory,
 				"mariadb_root_password": server.get_password("mariadb_root_password"),
 				"db_port": server.db_port or 3306,
+				"is_unified_server": server.is_unified_server,
 			}
 		if server.doctype == "Server" and server.is_unified_server:
 			database_server: DatabaseServer = frappe.get_doc("Database Server", server.database_server)
@@ -848,6 +851,7 @@ class VirtualMachine(Document):
 				"ansible_memtotal_mb": memory,
 				"mariadb_root_password": database_server.get_password("mariadb_root_password"),
 				"db_port": database_server.db_port or 3306,
+				"is_unified_server": True,
 			}
 
 		return None
@@ -896,6 +900,9 @@ class VirtualMachine(Document):
 			context.update(
 				{
 					"log_requests": True,
+					"mariadb_monitor_password": frappe.get_doc("Cluster", server.cluster).get_password(
+						"mariadb_monitor_password"
+					),
 					"mariadb_config": frappe.render_template(
 						"press/playbooks/roles/mariadb/templates/mariadb.cnf",
 						mariadb_context,
@@ -1858,7 +1865,7 @@ class VirtualMachine(Document):
 					response = client.primary_ips.create(
 						type="ipv4",
 						name=f"{self.name}-ipv4",
-						datacenter=server_instance.datacenter,
+						assignee_type="server",
 						assignee_id=server_instance.id,
 						auto_delete=False,
 					)
@@ -2344,6 +2351,7 @@ class VirtualMachine(Document):
 		self.save()
 
 	@frappe.whitelist()
+	@safe_for_readers
 	def get_ebs_performance(self):
 		if self.cloud_provider == "AWS EC2":
 			volume = self.volumes[0]
@@ -2364,6 +2372,22 @@ class VirtualMachine(Document):
 		self.sync()
 
 	@frappe.whitelist()
+	def convert_to_gp3a(self, volume_id):
+		if self.cloud_provider != "AWS EC2":
+			return
+		volume = find(self.volumes, lambda v: v.volume_id == volume_id)
+		# TrimOnAttach takes effect only after the volume is reattached (or the instance is stopped and started)
+		self.client().modify_volume(
+			VolumeId=volume.volume_id,
+			VolumeType="gp3a",
+			Iops=max(volume.iops or 0, 3000),
+			Throughput=max(volume.throughput or 0, 125),
+			TrimOnAttach="enabled",
+		)
+		self.sync()
+
+	@frappe.whitelist()
+	@safe_for_readers
 	def get_oci_volume_performance(self):
 		if self.cloud_provider == "OCI":
 			volume = self.volumes[0]
@@ -2669,7 +2693,9 @@ class VirtualMachine(Document):
 		return groups
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Infrastructure Manager")
 	def get_serial_console_credentials(self):
+		self.check_serial_console_access()
 		client = self.client("ec2-instance-connect")
 		client.send_serial_console_ssh_public_key(
 			InstanceId=self.instance_id,
@@ -2685,7 +2711,18 @@ class VirtualMachine(Document):
 			"command": f"ssh {username}@{host}",
 		}
 
+	def check_serial_console_access(self):
+		"""Staff without System Manager reach the serial console only of a server they can reach."""
+		check_console_role()
+		if has_system_manager_role():
+			return
+		server = self.get_server()
+		if not server:
+			frappe.throw(f"Virtual Machine {self.name} has no server", frappe.PermissionError)
+		check_console_access(server.doctype, server.name)
+
 	@frappe.whitelist()
+	@needs_staff_role("Press Infrastructure Manager")
 	def reboot_with_serial_console(self):
 		if self.cloud_provider == "AWS EC2":
 			self.get_server().reboot_with_serial_console()
@@ -2700,11 +2737,11 @@ class VirtualMachine(Document):
 
 		self.sync()
 
-	def attach_to_firewall(self, firewall_id: int):
+	def attach_to_firewall(self, firewall_id: str | int):
 		if self.cloud_provider == "AWS EC2":
 			self.client().modify_instance_attribute(
 				InstanceId=self.instance_id,
-				Groups=[*self.get_security_groups(), firewall_id],
+				Groups=list(dict.fromkeys([*self.get_security_groups(), firewall_id])),
 			)
 
 		elif self.cloud_provider == "OCI":
@@ -2720,21 +2757,30 @@ class VirtualMachine(Document):
 			).data
 
 			vnic_id = attachments[0].vnic_id
-			network_client.update_vnic(
-				vnic_id,
-				UpdateVnicDetails(network_security_group_ids=[*self.get_security_groups() + firewall_id]),
-			)
+
+			nsg_ids = network_client.get_vnic(vnic_id).data.nsg_ids or []
+
+			if firewall_id not in nsg_ids:
+				network_client.update_vnic(
+					vnic_id,
+					UpdateVnicDetails(nsg_ids=[*nsg_ids, firewall_id]),
+				)
 
 		elif self.cloud_provider == "Hetzner":
 			from hcloud.firewalls.domain import FirewallResource
 
 			client = self.client()
 			firewall = client.firewalls.get_by_id(firewall_id)
-			firewall.apply_to_resources(
-				resources=[FirewallResource("server", self.get_hetzner_server_instance(fetch_data=False))]
-			)
+			try:
+				firewall.apply_to_resources(
+					resources=[FirewallResource("server", self.get_hetzner_server_instance(fetch_data=False))]
+				)
+			except APIException as e:
+				# A retry finds the firewall already applied
+				if e.code != "firewall_already_applied":
+					raise
 
-	def detach_from_firewall(self, firewall_id: int):
+	def detach_from_firewall(self, firewall_id: str | int):
 		if self.cloud_provider == "AWS EC2":
 			security_groups = [sg for sg in self.get_security_groups() if sg != firewall_id]
 
@@ -2757,19 +2803,25 @@ class VirtualMachine(Document):
 
 			vnic_id = attachments[0].vnic_id
 
-			nsg_ids = [nsg for nsg in self.get_security_groups() if nsg != firewall_id]
+			nsg_ids = network_client.get_vnic(vnic_id).data.nsg_ids or []
 
-			network_client.update_vnic(vnic_id, UpdateVnicDetails(network_security_group_ids=nsg_ids))
+			if firewall_id in nsg_ids:
+				nsg_ids = [nsg for nsg in nsg_ids if nsg != firewall_id]
+				network_client.update_vnic(vnic_id, UpdateVnicDetails(nsg_ids=nsg_ids))
 
 		elif self.cloud_provider == "Hetzner":
 			from hcloud.firewalls.domain import FirewallResource
 
 			client = self.client()
 			firewall = client.firewalls.get_by_id(firewall_id)
-
-			firewall.remove_from_resources(
-				resources=[FirewallResource("server", self.get_hetzner_server_instance(fetch_data=False))]
-			)
+			try:
+				firewall.remove_from_resources(
+					resources=[FirewallResource("server", self.get_hetzner_server_instance(fetch_data=False))]
+				)
+			except APIException as e:
+				# A retry finds the firewall already removed
+				if e.code != "firewall_already_removed":
+					raise
 
 	@classmethod
 	def bulk_sync_aws(cls):
@@ -2780,6 +2832,7 @@ class VirtualMachine(Document):
 				{
 					"status": ("not in", ("Terminated", "Draft")),
 					"cloud_provider": "AWS EC2",
+					"skip_sync": False,
 				},
 				group_by="cluster",
 			)
@@ -2790,6 +2843,7 @@ class VirtualMachine(Document):
 				{
 					"status": ("not in", ("Terminated", "Draft")),
 					"cloud_provider": "AWS EC2",
+					"skip_sync": False,
 				},
 				group_by="cluster",
 			)
@@ -2862,6 +2916,7 @@ class VirtualMachine(Document):
 				"Virtual Machine",
 				filters={
 					"status": ("not in", ("Terminated", "Draft")),
+					"skip_sync": False,
 					"cloud_provider": "OCI",
 					"cluster": cluster,
 					"instance_id": ("is", "set"),
@@ -2894,6 +2949,7 @@ class VirtualMachine(Document):
 				"Virtual Machine",
 				filters={
 					"status": ("not in", ("Terminated", "Draft")),
+					"skip_sync": False,
 					"cloud_provider": "OCI",
 					"cluster": cluster.name,
 					"instance_id": ("is", "set"),
@@ -2949,6 +3005,7 @@ class VirtualMachine(Document):
 					"cloud_provider": "Hetzner",
 					"cluster": cluster_name,
 					"instance_id": ("is", "set"),
+					"skip_sync": False,
 				},
 				pluck="name",
 				limit=1,
@@ -2969,25 +3026,24 @@ class VirtualMachine(Document):
 		cluster: Cluster = frappe.get_doc("Cluster", cluster_name)
 		client: HetznerClient = self.client()
 		try:
-			servers = client.servers.get_all()
-			instance_ids = frappe.get_all(
+			servers = {str(server.id): server for server in client.servers.get_all()}
+			machines = frappe.get_all(
 				"Virtual Machine",
 				filters={
 					"status": ("not in", ("Terminated", "Draft")),
 					"cloud_provider": "Hetzner",
 					"cluster": cluster.name,
 					"instance_id": ("is", "set"),
+					"skip_sync": False,
 				},
-				pluck="instance_id",
+				fields=["name", "instance_id"],
 			)
-			instance_ids = set(instance_ids)
-			# filter out non-existing instances
-			servers = [server for server in servers if str(server.id) in instance_ids]
 
-			for server in servers:
-				machine: VirtualMachine = frappe.get_doc("Virtual Machine", {"instance_id": str(server.id)})
+			for row in machines:
+				machine = VirtualMachine("Virtual Machine", row.name)
 				try:
-					machine.sync(server_instance=server)
+					# A server missing from the list is fetched by id, so a deleted one becomes Terminated
+					machine.sync(server_instance=servers.get(row.instance_id))
 					frappe.db.commit()  # release lock
 				except Exception:
 					log_error("Virtual Machine Sync Error", virtual_machine=machine.name)
@@ -3065,13 +3121,21 @@ class VirtualMachine(Document):
 
 		return volume_id
 
-	def attach_new_volume_hetzner(self, size, iops=None, throughput=None, log_activity: bool = True):
+	def attach_new_volume_hetzner(
+		self,
+		size,
+		iops=None,
+		throughput=None,
+		log_activity: bool = True,
+		is_temporary_volume: bool = False,
+		name: str | None = None,
+	):
 		_ = iops
 		_ = throughput
 
 		volume_create_request = self.client().volumes.create(
 			size=size,
-			name=f"{self.name}-vol-{frappe.generate_hash(length=8)}",
+			name=name or f"{self.name}-vol-{frappe.generate_hash(length=8)}",
 			format="ext4",
 			automount=False,
 			server=self.get_hetzner_server_instance(fetch_data=False),
@@ -3079,6 +3143,10 @@ class VirtualMachine(Document):
 		volume_create_request.action.wait_until_finished(HETZNER_ACTION_RETRIES)
 		for action in volume_create_request.next_actions:
 			action.wait_until_finished(HETZNER_ACTION_RETRIES)
+
+		if is_temporary_volume:
+			self.append("temporary_volumes", {"device": volume_create_request.volume.linux_device})
+			self.save()
 
 		if log_activity and (server := self.get_server()):
 			log_server_activity(
@@ -3089,6 +3157,20 @@ class VirtualMachine(Document):
 			)
 
 		return volume_create_request.volume.id
+
+	def attach_temporary_volume_hetzner(self, name: str, size: int) -> str:
+		"""Attach the temporary volume with this name. Create it only when no volume has the name, so a retry reuses it."""
+		volume = self.client().volumes.get_by_name(name)
+		if not volume:
+			return str(self.attach_new_volume_hetzner(size, is_temporary_volume=True, name=name))
+
+		if not volume.server:
+			server = self.get_hetzner_server_instance(fetch_data=False)
+			volume.attach(server, automount=False).wait_until_finished(HETZNER_ACTION_RETRIES)
+		if not find(self.temporary_volumes, lambda row: row.device == volume.linux_device):
+			self.append("temporary_volumes", {"device": volume.linux_device})
+			self.save()
+		return str(volume.id)
 
 	@frappe.whitelist()
 	def attach_new_volume(self, size, iops=None, throughput=None, log_activity: bool = True):

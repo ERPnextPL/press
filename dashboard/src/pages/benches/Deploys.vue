@@ -11,10 +11,9 @@ import { defineAsyncComponent, h, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { toast } from 'vue-sonner'
 import Scrollbar from '@/components/common/Scrollbar.vue'
-import { confirmDialog, renderDialog } from '@/utils/components'
-import { date, duration } from '@/utils/format'
+import { renderDialog } from '@/utils/components'
+import { date, finishedDuration } from '@/utils/format'
 import { pollReleasePipelineValidationStatus } from '@/utils/pollReleasePipeline'
-import { getToastErrorMessage } from '@/utils/toast'
 
 interface Props {
 	name?: string
@@ -33,6 +32,8 @@ const deployBuilds = createListResource({
 	filters: {
 		group: props.name,
 		creation: ['<=', '2026-04-21 23:49:24'],
+		// the tab itself opens for support, so the list must too
+		skip_team_filter_for_system_user_and_support_agent: true,
 	},
 	orderBy: 'creation desc',
 })
@@ -42,6 +43,8 @@ const pipelines = createListResource({
 	fields: ['name', 'status', 'creation', 'owner'],
 	filters: {
 		release_group: props.name,
+		// the tab itself opens for support, so the list must too
+		skip_team_filter_for_system_user_and_support_agent: true,
 	},
 	orderBy: 'creation desc',
 })
@@ -89,45 +92,26 @@ function handleDeploy() {
 		return toast.error('Deploy is in progress. Please wait for it to complete.')
 	}
 
-	if (group.doc?.deploy_information?.update_available) {
-		const UpdateReleaseGroupDialog = defineAsyncComponent(
-			() => import('@/components/group/UpdateReleaseGroupDialog.vue'),
-		)
-		renderDialog(
-			h(UpdateReleaseGroupDialog, {
-				bench: group.name,
-				lastDeploy: true,
-				onSuccess(candidate: string) {
-					group.doc.deploy_information.has_running_release_pipeline = true
-					group.doc.deploy_information.update_available = false
-					if (candidate) {
-						group.doc.deploy_information.last_deploy = { name: candidate }
-					}
-					pollReleasePipelineValidationStatus(group)
-				},
-			}),
-		)
+	const UpdateReleaseGroupDialog = defineAsyncComponent(
+		() => import('@/components/group/UpdateReleaseGroupDialog.vue'),
+	)
 
-		return
-	}
-
-	return confirmDialog({
-		title: 'Deploy without app updates?',
-		message:
-			'No app updates detected. Changes in dependencies and environment variables will be applied on deploying.',
-		onSuccess: ({ hide }: { hide: () => void }) => {
-			toast.promise(group.redeploy.submit(), {
-				loading: 'Deploying...',
-				success: () => {
-					hide()
-					pipelines.reload()
-					deployBuilds.reload()
-					return 'Changes Deployed'
-				},
-				error: (e: Error) => getToastErrorMessage(e),
-			})
-		},
-	})
+	renderDialog(
+		h(UpdateReleaseGroupDialog, {
+			bench: group.name,
+			lastDeploy: true,
+			onSuccess(candidate: string) {
+				group.doc.deploy_information.has_running_release_pipeline = true
+				group.doc.deploy_information.update_available = false
+				if (candidate) {
+					group.doc.deploy_information.last_deploy = { name: candidate }
+				}
+				pollReleasePipelineValidationStatus(group)
+				pipelines.reload()
+				deployBuilds.reload()
+			},
+		}),
+	)
 }
 </script>
 
@@ -159,7 +143,7 @@ function handleDeploy() {
 			<lucide-refresh-ccw class="size-4" />
 		</Button>
 
-		<Button @click="handleDeploy" v-if='mode == "older"'>
+		<Button @click="handleDeploy">
 			<template #prefix> <LucideRocket class="size-4" /></template>
 			Deploy
 		</Button>
@@ -209,7 +193,7 @@ function handleDeploy() {
 
 					<template v-if="mode === 'older'">
 						<div class="table-cell" role="cell">
-							{{ duration(item.build_duration) }}
+							{{ finishedDuration(item.build_duration, item.status) }}
 						</div>
 						<div class="table-cell hover:rounded-r" role="cell">
 							{{ item.owner }}

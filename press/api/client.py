@@ -13,15 +13,14 @@ from frappe.handler import run_doc_method as _run_doc_method
 from frappe.model import child_table_fields, default_fields
 from frappe.model.base_document import get_controller
 from frappe.monitor import add_data_to_monitor
-from frappe.query_builder.terms import ValueWrapper
 from frappe.utils import cstr
 from pypika.queries import QueryBuilder
 
-from press.access import dashboard_access_rules, ownership
+from press.access import SECTIONS, dashboard_access_rules, ownership
 from press.access.support_access import has_support_access
 from press.exceptions import TeamHeaderNotInRequestError
 from press.guards import role_guard
-from press.guards.role_guard.document import has_user_permission
+from press.guards.role_guard.notification import restrict_to_roles
 from press.telemetry import sentry
 from press.utils import has_role
 
@@ -115,6 +114,10 @@ ALLOWED_DOCTYPES = [
 	"Plan Change",
 ]
 
+# What a dashboard save carries along but never means to write: the standard
+# fields, and the access sections `dashboard_access_rules` adds in `get`.
+READ_ONLY_FIELDS = frozenset([*default_fields, *child_table_fields, *SECTIONS])
+
 whitelisted_methods = set()
 
 
@@ -159,7 +162,7 @@ def get_list(
 
 	apply_team_filter = not (
 		filters.get("skip_team_filter_for_system_user_and_support_agent")
-		and (frappe.local.system_user() or has_role("Press Support Agent"))
+		and (frappe.local.system_user() or has_role("Press Employee"))
 	)
 	if apply_team_filter and meta.has_field("team"):
 		valid_filters.team = frappe.local.team().name
@@ -210,15 +213,12 @@ def get_list_query(
 
 	query = ownership.scope_query(doctype, meta, filters, query)
 
-	restricted_doctypes = ("Site", "Release Group", "Server")
-	if doctype in restricted_doctypes and role_guard.is_restricted() and not has_user_permission(doctype):
-		permitted_documents = role_guard.permitted_documents(doctype)
-		if not permitted_documents:
-			query = query.where(ValueWrapper(1) == 0)  # Hack!
-		else:
-			QueryDoctype = frappe.qb.DocType(doctype)
-			query = query.where(QueryDoctype.name.isin(permitted_documents))
-
+	if doctype in role_guard.LIMITED_DOCTYPES:
+		return role_guard.filter_permitted(query, doctype, frappe.qb.DocType(doctype).name)
+	if doctype == "Bench":
+		return role_guard.filter_permitted(query, "Release Group", frappe.qb.DocType("Bench").group)
+	if doctype == "Press Notification":
+		return restrict_to_roles(query)
 	return query
 
 
@@ -242,7 +242,7 @@ def get(doctype, name):  # noqa: C901
 	check_permissions(doctype)
 	is_support = has_support_access(doctype, name)
 	is_system_user = frappe.local.system_user()
-	check_permission = not (is_system_user or is_support)
+	check_permission = not (is_system_user or is_support or doctype in ownership.OWNERSHIP_READ_DOCTYPES)
 
 	try:
 		doc = frappe.get_doc(doctype, name, check_permission=check_permission)
@@ -334,15 +334,10 @@ def set_value(doctype: str, name: str, fieldname: dict | str, value: str | None 
 	if not has_support_access(doctype, name):
 		check_document_write_access(doctype, name)
 
-	check_editable_fields(doctype, fields_being_set(fieldname, value))
+	values = writable_values(values_being_set(fieldname, value))
+	check_editable_fields(doctype, list(values))
 
-	fields = fieldname if isinstance(fieldname, dict) else {fieldname: value}
-	for field in fields:
-		# fields mentioned in dashboard_fields are allowed to be set via set_value
-		if not is_allowed_field(doctype, field):
-			raise_not_permitted()
-
-	_set_value(doctype, name, fieldname, value)
+	_set_value(doctype, name, values, None)
 
 	# frappe set_value returns just the doc and not press's overriden `get_doc`
 	return get(doctype, name)
@@ -371,16 +366,13 @@ def run_doc_method(dt: str, dn: str, method: str, args: dict | None = None):
 	add_data_to_monitor(press_api_client_method="run_doc_method", press_api_client_payload=context_data)
 	sentry.set_context("press_client", {"method": "run_doc_method", "data": context_data})
 
-	check_permissions(dt)
-	if not has_support_access(dt, dn):
-		check_document_write_access(dt, dn)
-	check_dashboard_actions(dt, dn, method)
+	check_doc_method_access(dt, dn, method)
 
 	_run_doc_method(
 		dt=dt,
 		dn=dn,
 		method=method,
-		args=fix_args(method, args),
+		args=fix_args(dt, dn, method, args),
 	)
 
 	frappe.response.docs = [get(dt, dn)]
@@ -405,6 +397,20 @@ def search_link(
 	add_data_to_monitor(press_api_client_method="search_link", press_api_client_payload=context_data)
 	sentry.set_context("press_client", {"method": "search_link", "data": context_data})
 
+	q = link_query(doctype, query, filters, order_by, page_length)
+	if frappe.get_meta(doctype).has_field("team"):
+		q = q.where(frappe.qb.DocType(doctype).team == frappe.local.team().name)
+	return q.run(as_dict=1)
+
+
+def link_query(
+	doctype: str,
+	query: str | None = None,
+	filters: dict | None = None,
+	order_by: str | None = None,
+	page_length: int | None = None,
+):
+	"""The query of `search_link` without the team filter. The caller must limit it to the documents it may show."""
 	check_permissions(doctype)
 	if doctype == "Team" and not frappe.local.system_user():
 		raise_not_permitted()
@@ -430,14 +436,12 @@ def search_link(
 		q = q.where(DocType.enabled == 1)
 	if meta.has_field("disabled"):
 		q = q.where(DocType.disabled != 1)
-	if meta.has_field("team") and (not frappe.local.system_user() or 1):
-		q = q.where(DocType.team == frappe.local.team().name)
 	if query:
 		condition = DocType.name.like(f"%{query}%")
 		if meta.title_field:
 			condition = condition | DocType[meta.title_field].like(f"%{query}%")
 		q = q.where(condition)
-	return q.run(as_dict=1)
+	return q
 
 
 def check_document_access(doctype: str, name: str, doc=None):
@@ -454,6 +458,16 @@ def check_document_write_access(doctype: str, name: str):
 		raise_not_permitted()
 
 	check_document_access(doctype, name)
+	if not role_guard.permits(doctype, name):
+		raise_not_permitted()
+
+
+def check_doc_method_access(doctype: str, name: str, method: str):
+	"""The checks the dashboard runs before it calls a document's method."""
+	check_permissions(doctype)
+	if not has_support_access(doctype, name):
+		check_document_write_access(doctype, name)
+	check_dashboard_actions(doctype, name, method)
 
 
 def check_dashboard_actions(doctype, name, method):
@@ -525,22 +539,35 @@ def is_allowed_field(doctype, field):
 	return False
 
 
-def fields_being_set(fieldname: dict | str, value: str | None) -> list[str]:
-	"""The fields `frappe.client.set_value` will write, however it was called.
+def values_being_set(fieldname: dict | str, value: str | None) -> dict:
+	"""What `set_value` was asked to write, however it was called.
 
 	It takes either a mapping or a single fieldname with its value, and a
 	fieldname that parses as JSON is treated as the mapping.
 	"""
 	if isinstance(fieldname, dict):
-		return list(fieldname)
+		return fieldname
 
 	if value:
-		return [fieldname]
+		return {fieldname: value}
 
 	try:
-		return list(json.loads(fieldname))
+		values = json.loads(fieldname)
 	except (TypeError, ValueError):
-		return [fieldname]
+		values = None
+
+	return values if isinstance(values, dict) else {fieldname: ""}
+
+
+def writable_values(values: dict) -> dict:
+	"""Leave out what the dashboard sends back without meaning to write it.
+
+	A dashboard editor saves by posting the whole document it read, so the
+	standard fields and the access sections `get` adds ride along with the
+	edited ones. Refusing the write over those would fail every such save, and
+	honouring them would let a request rewrite `owner` or `docstatus`.
+	"""
+	return {field: value for field, value in values.items() if field not in READ_ONLY_FIELDS}
 
 
 def check_editable_fields(doctype: str, fields: list[str]):
@@ -654,11 +681,12 @@ def dashboard_whitelist(allow_guest=False, xss_safe=False, methods=None):
 	return wrapper
 
 
-def fix_args(method, args):
-	# This is a fixer function. Certain callers of `run_doc_method`
-	# pass duplicates of the passed kwargs in the `args` arg.
-	#
-	# This causes "got multiple values for argument 'method'"
+def fix_args(dt, dn, method, args):
+	# frappe-ui's `submit()` with no params re-sends the last request, so `args`
+	# arrives as `{dt, dn, method, args}`, once more for each repeat call.
+	while isinstance(args, dict) and args.get("dt") == dt and args.get("dn") == dn:
+		args = args.get("args")
+
 	if not isinstance(args, dict):
 		return args
 

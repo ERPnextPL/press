@@ -6,6 +6,7 @@ import ipaddress
 import frappe
 from frappe import _
 from frappe.model.document import Document
+from frappe.utils import cstr
 
 from press.overrides import has_permission as has_press_permission
 from press.press.doctype.server.server import Server
@@ -32,6 +33,13 @@ class ServerFirewall(Document):
 	# end: auto-generated types
 
 	dashboard_fields = (
+		"enabled",
+		"rules",
+	)
+
+	# The firewall page is an editor: it flips the switch and rewrites the rules
+	# table, then saves both through `set_value`.
+	dashboard_editable_fields = (
 		"enabled",
 		"rules",
 	)
@@ -113,10 +121,13 @@ class ServerFirewall(Document):
 
 	def _sync_nginx(self):
 		"""Update Nginx access rules with allowed and denied IPs."""
+		server = self.server
 		ip_accept = self.get_allowed_ips_for_nginx()
 		ip_drop = [rule.source for rule in self.rules if rule.action == "Deny" and rule.source]
 		try:
-			return self.server.agent.update_nginx_access(ip_accept, ip_drop)
+			# The proxy IP travels with the rules: nginx needs it to read the
+			# visitor's address off X-Real-IP instead of matching the proxy.
+			return server.agent.update_nginx_access(ip_accept, ip_drop, server.get_proxy_ip())
 		except Exception:
 			log_error("Failed to sync nginx access rules", doc=self)
 
@@ -131,9 +142,18 @@ class ServerFirewall(Document):
 		if not ip:
 			return
 		try:
-			ipaddress.ip_network(ip, strict=False)
+			network = ipaddress.ip_network(ip, strict=False)
 		except ValueError:
 			message = _("{0} is not a valid IP address or CIDR.").format(ip)
+			frappe.throw(message, frappe.ValidationError)
+		self.validate_not_unspecified(ip, network)
+
+	def validate_not_unspecified(self, ip: str, network: ipaddress.IPv4Network | ipaddress.IPv6Network):
+		"""Reject a bare 0.0.0.0 or ::, which ufw and nginx read as one host that sends no traffic."""
+		if network.network_address.is_unspecified and network.prefixlen == network.max_prefixlen:
+			message = _("{0} matches no traffic. To match every address, use {1}.").format(
+				ip, f"{network.network_address}/0"
+			)
 			frappe.throw(message, frappe.ValidationError)
 
 	def validate_port(self, port):
@@ -164,14 +184,8 @@ class ServerFirewall(Document):
 			ips.append(proxy_ip)
 		if nat_ip := self.server.get_nat_gateway_ip():
 			ips.append(str(ipaddress.ip_network(nat_ip + "/24", strict=False)))
-		if self.production_ip:
-			ips.append(self.production_ip)
+		ips.extend(production_ips())
 		return ips
-
-	@property
-	def production_ip(self) -> str | None:
-		"""Return the production server IP from Press Settings."""
-		return frappe.db.get_single_value("Press Settings", "production_server_ip", cache=True)
 
 	@property
 	def server(self) -> Server:
@@ -182,6 +196,17 @@ class ServerFirewall(Document):
 def has_permission(doc, user=None, permission_type=None) -> bool:
 	"""Check if the user has permission to access this firewall's server."""
 	return has_press_permission(doc.server, permission_type, user)
+
+
+def production_ips() -> list[str]:
+	"""Return the IPs of the Press production host from Press Settings, one per line."""
+	return cstr(frappe.db.get_single_value("Press Settings", "production_server_ip", cache=True)).split()
+
+
+def sync_enabled_firewalls():
+	"""Sync each enabled firewall, so that its allow lists have the current production IPs."""
+	for name in frappe.get_all("Server Firewall", {"enabled": 1}, pluck="name"):
+		frappe.get_doc("Server Firewall", name).sync()
 
 
 def from_server(doc, method=None) -> ServerFirewall | None:

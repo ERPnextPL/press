@@ -4,10 +4,13 @@
 
 import frappe
 
+from press.utils.deleted_user import create_deleted_user
+
 
 def after_install():
 	create_administrator_team()
 	create_default_cluster()
+	create_deleted_user()
 
 
 def create_administrator_team():
@@ -26,4 +29,6 @@ def create_administrator_team():
 
 def create_default_cluster():
 	default_cluster = frappe.get_doc({"doctype": "Cluster", "name": "Default"})
+	# No bucket exists at install. Set one before the first offsite backup or the next save.
+	default_cluster.flags.ignore_mandatory = True
 	default_cluster.insert()

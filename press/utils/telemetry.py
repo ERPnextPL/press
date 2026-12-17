@@ -2,57 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import re
-from contextlib import suppress
 
 import frappe
 import requests
-from posthog import Posthog
 
 from press.utils import log_error
-
-
-def init_telemetry():
-	"""Init posthog for server side telemetry."""
-	if hasattr(frappe.local, "posthog"):
-		return
-
-	posthog_host = frappe.conf.get("posthog_host")
-	posthog_project_id = frappe.conf.get("posthog_project_id")
-
-	if not posthog_host or not posthog_project_id:
-		return
-
-	with suppress(Exception):
-		frappe.local.posthog = Posthog(posthog_project_id, host=posthog_host)
-
-
-def capture(event, app, distinct_id=None):
-	init_telemetry()
-	ph: Posthog = getattr(frappe.local, "posthog", None)
-	with suppress(Exception):
-		properties = {}
-		if app == "fc_product_trial":
-			properties = {"product_trial": True}
-		ph and ph.capture(
-			distinct_id=distinct_id or frappe.local.site, event=f"{app}_{event}", properties=properties
-		)
-
-
-def identify(site, **kwargs):
-	init_telemetry()
-	ph: Posthog = getattr(frappe.local, "posthog", None)
-	with suppress(Exception):
-		ph and ph.identify(site, kwargs)
-
-
-@frappe.whitelist(allow_guest=True)
-def capture_read_event(email: str | None = None):
-	try:
-		capture("read_email", "fc_signup", email)
-	except Exception as e:
-		log_error("Failed to capture read_email event", e)
-	finally:
-		frappe.response.update(frappe.utils.get_imaginary_pixel_response())
 
 
 def _pulse_credentials():
@@ -62,7 +16,7 @@ def _pulse_credentials():
 	)
 
 
-def _pulse_post(method: str, payload: dict, enqueue: bool = False):
+def _pulse_post(api_method: str, payload: dict, enqueue: bool = False):
 	"""POST to a Pulse API method server-to-server (key in the X-Pulse-API-Key header).
 
 	Best-effort, never raises. With `enqueue`, the POST runs in a background job after
@@ -71,6 +25,9 @@ def _pulse_post(method: str, payload: dict, enqueue: bool = False):
 	nothing. capture stays synchronous (one job per event would flood the queue). We
 	post directly (no framework client) because cloud.frappe.io's framework predates
 	`frappe.utils.telemetry.pulse`.
+
+	Named `api_method` (not `method`) because it is forwarded through `frappe.enqueue`,
+	whose own first parameter is `method` — a `method` kwarg would collide with it.
 	"""
 	pulse_site, pulse_api_key = _pulse_credentials()
 	if not pulse_site or not pulse_api_key:
@@ -81,14 +38,14 @@ def _pulse_post(method: str, payload: dict, enqueue: bool = False):
 			"press.utils.telemetry._pulse_post",
 			queue="short",
 			enqueue_after_commit=True,
-			method=method,
+			api_method=api_method,
 			payload=payload,
 		)
 		return
 
 	try:
 		requests.post(
-			f"https://{pulse_site}/api/method/pulse.api.{method}",
+			f"https://{pulse_site}/api/method/pulse.api.{api_method}",
 			headers={
 				"Content-Type": "application/json",
 				"X-Pulse-API-Key": pulse_api_key,
@@ -97,7 +54,7 @@ def _pulse_post(method: str, payload: dict, enqueue: bool = False):
 			timeout=10,
 		)
 	except Exception:
-		log_error(f"Failed to call pulse.api.{method}")
+		log_error(f"Failed to call pulse.api.{api_method}")
 
 
 def capture_pulse(event, data, team=None):
@@ -118,7 +75,6 @@ def capture_pulse(event, data, team=None):
 			]
 		},
 	)
-
 
 
 def _current_team() -> str | None:

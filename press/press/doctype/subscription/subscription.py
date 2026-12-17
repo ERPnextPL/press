@@ -12,6 +12,7 @@ from frappe.model.document import Document
 from frappe.query_builder.functions import Coalesce, Count
 from frappe.utils import cint, flt
 
+from press.access.staff_roles import needs_staff_role
 from press.overrides import get_permission_query_conditions_for_doctype
 from press.press.doctype.database_server.database_server import DatabaseServer
 from press.press.doctype.s3_storage_plan.s3_storage_plan import AUDIT_LOG_STORAGE_PLAN
@@ -155,6 +156,7 @@ class Subscription(Document):
 		return False
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Billing Manager")
 	def create_usage_record(self, date: DF.Date | None = None):  # noqa: C901
 		cannot_charge = not self.can_charge_for_subscription()
 		if cannot_charge:
@@ -174,8 +176,8 @@ class Subscription(Document):
 		if team.billing_team and team.payment_mode == "Paid By Partner":
 			team = frappe.get_cached_doc("Team", team.billing_team)
 
-		if not team.get_upcoming_invoice():
-			team.create_upcoming_invoice()
+		if not team.get_upcoming_invoice(date):
+			team.create_upcoming_invoice(date)
 
 		plan = frappe.get_cached_doc(self.plan_type, self.plan)
 
@@ -372,16 +374,19 @@ def paid_plans():
 		"Cluster Plan",
 		"Server Snapshot Plan",
 		"Static IP Plan",
+		"Server Snapshot Plan",
 		"S3 Storage Plan",
 	]
 
 	for name in doctypes:
 		doctype = frappe.qb.DocType(name)
+		# A plan priced in only one currency is still paid for teams in that currency
+		has_price = (doctype.price_inr > 0) | (doctype.price_usd > 0)
 		if name in ("Server Plan", "Site Plan"):
 			paid_plans += (
 				frappe.qb.from_(doctype)
 				.select(doctype.name)
-				.where(doctype.price_inr > 0)
+				.where(has_price)
 				.where((doctype.enabled == 1) | (doctype.legacy_plan == 1))
 				.run(pluck=True)
 			)
@@ -389,7 +394,7 @@ def paid_plans():
 			paid_plans += (
 				frappe.qb.from_(doctype)
 				.select(doctype.name)
-				.where(doctype.price_inr > 0)
+				.where(has_price)
 				.where(doctype.enabled == 1)
 				.run(pluck=True)
 			)

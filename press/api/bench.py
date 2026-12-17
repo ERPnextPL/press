@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import frappe
 import requests
 from frappe.core.utils import find, find_all
 from frappe.model.naming import append_number_if_name_exists
-from frappe.utils import flt, sbool
+from frappe.utils import cint, flt, sbool
+from frappe.utils.caching import redis_cache
 
-from press.api.github import branches, get_access_token
+from press.access.actions import ReleaseGroupActions
+from press.access.decorators import check_action, ensure_can_perform
+from press.api.github import get_access_token, get_branches
 from press.api.site import protected
+from press.guards import role_guard
+from press.mcp.whitelist import mcp_whitelist
 from press.press.doctype.agent_job.agent_job import job_detail
 from press.press.doctype.app.app import get_app_from_policies
 from press.press.doctype.app_patch.app_patch import create_app_patch
@@ -32,7 +37,9 @@ from press.press.doctype.release_group.release_group import (
 	ReleaseGroup,
 	new_release_group,
 )
+from press.press.doctype.site_config.site_config import parse_json_config_value
 from press.press.doctype.team.team import get_child_team_members
+from press.press.doctype.team_change.team_change import confirm_transfer
 from press.utils import (
 	docs,
 	get_app_tag,
@@ -224,6 +231,7 @@ def get_app_versions_list(only_frappe=False):
 		.select(
 			FrappeVersion.name.as_("version"),
 			FrappeVersion.status,
+			FrappeVersion.number,
 			FrappeVersion.default,
 			AppSource.name.as_("source"),
 			AppSource.app,
@@ -243,6 +251,7 @@ def get_app_versions_list(only_frappe=False):
 	rows = rows.run(as_dict=True)
 
 	version_list = unique(rows, lambda x: x.version)
+	version_list.sort(key=lambda x: (x.status == "Develop", -x.number))
 
 	return version_list, rows
 
@@ -284,7 +293,18 @@ def options():
 			f"Only enabled, public app sources appear here. To use a private app, add it to the bench from the Apps tab instead. {docs.doc_link(docs.CUSTOM_APP)}."
 		)
 
-	return {"versions": versions, "clusters": clusters}
+	return {"versions": versions, "clusters": clusters, "creation_servers": creation_server_options()}
+
+
+def creation_server_options() -> list[dict]:
+	"""Dedicated servers to pick from, for a member who can create benches only there."""
+	if not role_guard.creation.only_on_servers():
+		return []
+	return frappe.get_all(
+		"Server",
+		{"name": ("in", role_guard.creation.creation_servers()), "status": "Active"},
+		["name", "title", "cluster"],
+	)
 
 
 @frappe.whitelist()
@@ -355,7 +375,7 @@ def format_config_value(group: str, c: frappe._dict):
 	elif c.type == "Boolean":
 		c.value = bool(sbool(c.value))
 	elif c.type == "JSON":
-		c.value = frappe.parse_json(c.value)
+		c.value = parse_json_config_value(c.key, c.value)
 	elif c.type == "Password" and c.value == "*******":
 		c.value = frappe.get_value("Site Config", {"key": c.key, "parent": group}, "value")
 
@@ -562,10 +582,16 @@ def add_app(name, source, app):
 @frappe.whitelist()
 @protected("Release Group")
 def add_apps(name, apps):
+	ensure_can_manage_apps(name)
 	release_group: "ReleaseGroup" = frappe.get_doc("Release Group", name)
 	for app in apps:
 		app_name, source = app.values()
 		release_group.update_source(frappe._dict(name=source, app=app_name))
+
+
+def ensure_can_manage_apps(group: str) -> None:
+	team = frappe.db.get_value("Release Group", group, "team")
+	ensure_can_perform("Release Group", group, team, ReleaseGroupActions.ManageApps.value)
 
 
 @frappe.whitelist()
@@ -672,14 +698,30 @@ def get_installed_apps_in_version(name):
 	return apps
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Bench")
-def get_processes(name):
+def get_processes(name: str):
+	"""Bench: the status of each process in the bench container, from supervisorctl.
+
+	Shows whether the web server, the workers, the scheduler and Redis are running,
+	and for how long. Gives an empty list when the bench is not Active or Broken.
+
+	Args:
+		name: The bench's name, from list_documents on "Bench".
+	"""
 	bench: "Bench" = frappe.get_doc("Bench", name)
 	if bench.status != "Active" and bench.status != "Broken":
 		return []
-
+	# Each call runs a command in the container, so the assistant's repeated asks reuse one answer
+	if frappe.flags.in_team_context:
+		return cached_processes(name)
 	return bench.supervisorctl_status()
+
+
+@redis_cache(ttl=30)
+def cached_processes(name: str):
+	return frappe.get_doc("Bench", name).supervisorctl_status()
 
 
 @frappe.whitelist()
@@ -740,7 +782,7 @@ def candidate(name: str) -> dict | None:
 		"status": build.status,
 		"creation": build.creation,
 		"deployed": False,
-		"build_steps": build.build_steps,
+		"build_steps": build.get_redacted_build_steps(),
 		"build_start": build.build_start,
 		"build_end": build.build_end,
 		"build_duration": build.build_duration,
@@ -943,7 +985,8 @@ def branch_list(name: str, app: str) -> list[dict]:
 	if marketplace_app and app_source.public and (not belongs_to_current_team(marketplace_app[0])):
 		return get_branches_for_marketplace_app(app, marketplace_app[0], app_source)
 
-	return branches(repo_owner, repo_name, installation_id)
+	# App Source validate always sets the repository fields
+	return get_branches(cast("str", repo_owner), cast("str", repo_name), installation_id)
 
 
 @frappe.whitelist()
@@ -1078,11 +1121,12 @@ def update_all_sites(name):
 
 @frappe.whitelist()
 @protected("Release Group")
-def logs(name, bench):
+def logs(name: str, bench: str):
 	from press.agent import AgentRequestSkippedException
 
 	if frappe.db.get_value("Bench", bench, "group") != name:
 		return []
+	check_action("Release Group", name, ReleaseGroupActions.DevTools)
 
 	try:
 		return frappe.get_doc("Bench", bench).server_logs
@@ -1092,9 +1136,10 @@ def logs(name, bench):
 
 @frappe.whitelist()
 @protected("Release Group")
-def log(name, bench, log):
+def log(name: str, bench: str, log: str):
 	if frappe.db.get_value("Bench", bench, "group") != name:
 		frappe.throw(f"Release Group name {name} does not match Bench Release Group")
+	check_action("Release Group", name, ReleaseGroupActions.DevTools)
 	return frappe.get_doc("Bench", bench).get_server_log(log)
 
 
@@ -1130,6 +1175,7 @@ def rename(name, title):
 @frappe.whitelist()
 @protected("Release Group")
 def apply_patch(release_group: str, app: str, patch_config: dict) -> list[str]:
+	ensure_can_manage_apps(release_group)
 	team = get_current_team()
 
 	return create_app_patch(
@@ -1201,8 +1247,8 @@ def show_app_versions(name: str, dc_name: str) -> list[dict[str, Any]]:
 
 @frappe.whitelist()
 @protected("Release Group")
-def redeploy(name: str, dc_name: str) -> str:
-	response = redeploy_candidate(dc_name)
+def redeploy(name: str, dc_name: str, no_cache: bool = False) -> str:
+	response = redeploy_candidate(dc_name, no_cache=bool(sbool(no_cache)))
 
 	if response["error"]:
 		frappe.throw("Unable to redeploy this build!", frappe.ValidationError)
@@ -1212,60 +1258,13 @@ def redeploy(name: str, dc_name: str) -> str:
 
 @frappe.whitelist(allow_guest=True)
 def confirm_bench_transfer(key: str):
-	from frappe import _
-
-	if frappe.session.user == "Guest":
-		return frappe.respond_as_web_page(
-			_("Not Permitted"),
-			_("You need to be logged in to confirm the bench transfer."),
-			http_status_code=403,
-			indicator_color="red",
-			primary_action="/dashboard/login",
-			primary_label=_("Login"),
-		)
-
-	if not isinstance(key, str):
-		return frappe.respond_as_web_page(
-			_("Not Permitted"),
-			_("The link you are using is invalid."),
-			http_status_code=403,
-			indicator_color="red",
-		)
-
-	if team_change := frappe.db.get_value("Team Change", {"key": key}):
-		team_change = frappe.get_doc("Team Change", team_change)
-		to_team = team_change.to_team
-		if not frappe.db.get_value(
-			"Team Member", {"user": frappe.session.user, "parent": to_team, "parenttype": "Team"}
-		):
-			return frappe.respond_as_web_page(
-				_("Not Permitted"),
-				_("You are not a member of the team to which the site is being transferred."),
-				http_status_code=403,
-				indicator_color="red",
-			)
-
-		team_change.transfer_completed = True
-		team_change.save()
-		frappe.db.commit()
-
-		frappe.response.type = "redirect"
-		frappe.response.location = f"/dashboard/groups/{team_change.document_name}"
-		return None
-
-	return frappe.respond_as_web_page(
-		_("Not Permitted"),
-		_("The link you are using is invalid or expired."),
-		http_status_code=403,
-		indicator_color="red",
-	)
+	return confirm_transfer(key, "Release Group")
 
 
 @frappe.whitelist()
 def search_releases(
 	app: str,
 	source: str,
-	fields: list,
 	query: str | None = None,
 	limit: int = 10,
 	current_release: str | None = None,
@@ -1279,7 +1278,7 @@ def search_releases(
 		frappe.qb.from_(AppRelease)
 		.left_join(YankedAppRelease)
 		.on(YankedAppRelease.hash == AppRelease.hash)
-		.select(*fields)
+		.select(AppRelease.name, AppRelease.message, AppRelease.timestamp, AppRelease.hash)
 		.where(YankedAppRelease.hash.isnull())
 		.where(AppRelease.hash.like(f"%{query.strip()}%") | AppRelease.message.like(f"%{query.strip()}%"))
 	)
@@ -1293,7 +1292,8 @@ def search_releases(
 		q.where((AppRelease.public == 1) & (AppRelease.status == "Approved"))
 		.where((AppRelease.app == app) & (AppRelease.source == source))
 		.orderby(AppRelease.timestamp, order=frappe.qb.desc)
-		.limit(limit)
+		# Postponed annotations skip the type check of Frappe, so limit can arrive as a string
+		.limit(cint(limit))
 	)
 
 	return q.run(as_dict=1)

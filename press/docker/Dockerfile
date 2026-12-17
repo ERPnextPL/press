@@ -86,7 +86,8 @@ RUN --mount=type=cache,sharing=locked,target=/var/cache/apt apt-get update \
 COPY --chown=root:root supervisord.conf /etc/supervisor/supervisord.conf
 
 # Install Redis from PPA
-RUN --mount=type=cache,sharing=locked,target=/var/cache/apt curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg \
+# Redis rotated the repository signing key on 2026-12-16 and retired the /gpg URL
+RUN --mount=type=cache,sharing=locked,target=/var/cache/apt curl -fsSL https://packages.redis.io/keys/deb | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg \
   && echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb jammy main" | tee /etc/apt/sources.list.d/redis.list \
   && apt-get update \
   && apt-get install --yes --no-install-suggests --no-install-recommends \
@@ -107,6 +108,7 @@ python${PYTHON_VERSION}-venv \
   && rm -rf /var/lib/apt/lists/* \
   `#stage-pre-python`
 
+{% if install_wkhtmltopdf %}
 # Install wkhtmltopdf
 ENV {{ doc.get_dependency_version("wkhtmltopdf", True) }}
 
@@ -138,6 +140,7 @@ RUN wget https://github.com/Aradhya-Tripathi/wkhtmltopdf/releases/download/0.12.
   && dpkg -i wkhtmltox_0.12.5-1.jammy_amd64.deb \
   && rm wkhtmltox_0.12.5-1.jammy_amd64.deb \
   `#stage-pre-wkhtmltopdf`
+{% endif %}
 {% endif %}
 {% endif %}
 
@@ -249,10 +252,9 @@ RUN `#stage-bench-env`
 ENV {{v.key}} {{ v.value }}
 {% endfor %}
 
-# Install Boto and Requests for Asset store access
-RUN --mount=type=cache,target=/home/frappe/.cache,uid=1000,gid=1000 \
-  python${PYTHON_VERSION} -m pip install boto3 botocore requests \
-  `#stage-pre-Configure Asset Store`
+{% if use_asset_store %}
+COPY get_cached_app.py run_hooks.py* /usr/local/bin
+{% endif %}
 
 # Fix Git ownership warning
 RUN git config --global --add safe.directory /home/frappe/context/apps/frappe/.git
@@ -271,15 +273,34 @@ COPY --chown=frappe:frappe common_site_config.json /home/frappe/frappe-bench/sit
 # Pass control of get-app to a python file
 COPY --chmod=755 get_cached_app.py /usr/local/bin/get_cached_app.py
 
-# Prebundle headless Chromium for the Chrome-based PDF generator (frappe.utils.chromium)
+# Prebundle headless Chromium for the Chrome-based PDF generator
+# Frappe and print_designer both look for chromium/chrome-linux/headless_shell and
+# neither downloads it at print time, so fetch the archive here. Going through
+# `bench setup-chrome` would tie the image to a Frappe version that ships the
+# command, and a download at runtime lands in the container's writable layer,
+# which the next deploy throws away.
+# Bump CHROMIUM_URL together with the version Frappe pins in
+# frappe/utils/chromium/download.py.
+{% if is_arm_build %}
+# Chrome for Testing publishes no linux-arm64 build, so use Playwright's, as Frappe does.
+ARG CHROMIUM_URL=https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/1157/chromium-headless-shell-linux-arm64.zip
+{% else %}
+ARG CHROMIUM_URL=https://storage.googleapis.com/chrome-for-testing-public/133.0.6943.35/linux64/chrome-headless-shell-linux64.zip
+{% endif %}
 RUN --mount=type=cache,sharing=locked,id=chromium-{% if is_arm_build %}arm64{% else %}x86_64{% endif %},target=/home/frappe/chromium-cache,uid=1000,gid=1000 \
-  if [ -n "$(ls -A /home/frappe/chromium-cache 2>/dev/null)" ]; then \
-  mkdir -p /home/frappe/frappe-bench/chromium \
-  && cp -a /home/frappe/chromium-cache/. /home/frappe/frappe-bench/chromium/; \
-  elif bench setup-chrome --help > /dev/null 2>&1; then \
-  bench setup-chrome \
-  && cp -a /home/frappe/frappe-bench/chromium/. /home/frappe/chromium-cache/; \
-  else echo "bench setup-chrome unavailable on this Frappe version; skipping Chromium prebundle"; fi; \
+  if [ ! -f /home/frappe/chromium-cache/chrome-linux/headless_shell ]; then \
+  rm -rf /home/frappe/chromium-cache/chrome-linux /tmp/chromium-extract \
+  && wget -q -O /tmp/chromium.zip "$CHROMIUM_URL" \
+  && python${PYTHON_VERSION} -m zipfile -e /tmp/chromium.zip /tmp/chromium-extract \
+  && if [ -d /tmp/chromium-extract/chrome-linux ]; then \
+  mv /tmp/chromium-extract/chrome-linux /home/frappe/chromium-cache/chrome-linux; \
+  else mv /tmp/chromium-extract/chrome-headless-shell-* /home/frappe/chromium-cache/chrome-linux \
+  && mv /home/frappe/chromium-cache/chrome-linux/chrome-headless-shell /home/frappe/chromium-cache/chrome-linux/headless_shell; fi \
+  && rm -rf /tmp/chromium.zip /tmp/chromium-extract; fi \
+  && mkdir -p /home/frappe/frappe-bench/chromium \
+  && cp -a /home/frappe/chromium-cache/chrome-linux /home/frappe/frappe-bench/chromium/chrome-linux \
+  && chmod 0755 /home/frappe/frappe-bench/chromium/chrome-linux/headless_shell \
+  && /home/frappe/frappe-bench/chromium/chrome-linux/headless_shell --version \
   `#stage-setup-chromium`
 
 # Install other apps
@@ -288,14 +309,12 @@ RUN --mount=type=cache,sharing=locked,id=chromium-{% if is_arm_build %}arm64{% e
 
 
 {% if app.use_cached and use_asset_store %}
-RUN --mount=type=bind,source=apps/{{ app.app }},target=/home/frappe/context/apps/{{ app.app }} \
-  --mount=type=secret,id=build_token,mode=0444 \
-  BUILD_TOKEN="$(cat /run/secrets/build_token)" && python${PYTHON_VERSION} /usr/local/bin/get_cached_app.py \
+RUN --mount=type=cache,sharing=locked,target=/home/frappe/.cache,uid=1000,gid=1000 \
+  --mount=type=bind,source=apps/{{ app.app }},target=/home/frappe/context/apps/{{ app.app }} \
+  --mount=type=bind,source=stored_assets/{{ app.app }},target=/home/frappe/context/stored_assets/{{ app.app }} \
+  python${PYTHON_VERSION} /usr/local/bin/get_cached_app.py \
   {{ app.app }} \
   {{ app.hash }} \
-  "$BUILD_TOKEN" \
-  {{ site_url }} \
-  {{ upload_assets }} \
   `#stage-apps-{{ app.app }}`
 {% else %}
 RUN --mount=type=cache,sharing=locked,target=/home/frappe/.cache,uid=1000,gid=1000 \

@@ -42,6 +42,7 @@ import router from '../router'
 import { confirmDialog, icon, renderInDialog } from '../utils/components'
 import { dayjsLocal } from '../utils/dayjs'
 import { date, userCurrency } from '../utils/format'
+import { openInvoicePaymentPage } from '../utils/invoice'
 
 export default {
 	name: 'BillingInvoices',
@@ -60,9 +61,19 @@ export default {
 		}
 	},
 	computed: {
+		isPaidByPartner() {
+			// Usage of these teams goes to the invoice of the billing team
+			return (
+				this.$team.doc.payment_mode === 'Paid By Partner' &&
+				Boolean(this.$team.doc.billing_team)
+			)
+		},
 		options() {
 			return {
 				doctype: 'Invoice',
+				emptyStateMessage: this.isPaidByPartner
+					? 'Your partner pays for this account, so your partner gets the invoices.'
+					: undefined,
 				fields: [
 					'type',
 					'invoice_pdf',
@@ -191,9 +202,7 @@ export default {
 									onClick: (e) => {
 										e.stopPropagation()
 										if (row.stripe_invoice_url && row.payment_mode == 'Card') {
-											window.open(
-												`/api/method/press.api.client.run_doc_method?dt=Invoice&dn=${row.name}&method=stripe_payment_url`,
-											)
+											openInvoicePaymentPage(row.name)
 										} else {
 											this.showBuyPrepaidCreditsDialog = true
 											this.minimumAmount = row.amount_due

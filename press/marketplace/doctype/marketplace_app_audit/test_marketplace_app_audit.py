@@ -3,7 +3,9 @@
 
 import json
 import os
+import subprocess
 import tempfile
+import time
 from typing import ClassVar
 from unittest.mock import MagicMock, Mock, patch
 
@@ -22,7 +24,9 @@ from press.marketplace.doctype.marketplace_app_audit.checks.semgrep_rules import
 	_build_category_results,
 	_highest_audit_severity,
 	_parse_semgrep_errors,
+	_run_scan,
 	_serialize_finding,
+	run_semgrep_rules,
 )
 from press.marketplace.doctype.marketplace_app_audit.marketplace_app_audit import (
 	CheckResult,
@@ -204,6 +208,31 @@ class TestMarketplaceAppAudit(UnitTestCase):
 		audit.reload()
 		self.assertEqual(audit.audit_result, "Fail")
 
+	def test_overall_result_ignores_internal_only_checks(self):
+		release = self.create_release(self.source)
+		audit = self.create_audit_doc(release.name, status="Queued")
+		results = [
+			CheckResult(
+				check_id="meta_categories_checks",
+				check_name="No Categories",
+				category="Metadata",
+				result="Warn",
+				severity="Minor",
+				is_internal_only=True,
+			),
+			CheckResult(
+				check_id="meta_screenshots_checks",
+				check_name="Screenshots Checks",
+				category="Metadata",
+				result="Pass",
+				severity="Major",
+			),
+		]
+		with patch.object(MarketplaceAppAudit, "execute_audit_checks", return_value=results):
+			audit.run_audit()
+		audit.reload()
+		self.assertEqual(audit.audit_result, "Pass")
+
 	def test_approval_blocked_when_audit_fails(self):
 		release = self.create_release(self.source)
 		self.create_audit_doc(
@@ -233,6 +262,9 @@ class TestMarketplaceAppAudit(UnitTestCase):
 		self.marketplace_app.status = "Published"
 		self.marketplace_app.save(ignore_permissions=True)
 		self.assertEqual(self.marketplace_app.status, "Published")
+
+
+SEMGREP_RULES_MODULE = "press.marketplace.doctype.marketplace_app_audit.checks.semgrep_rules"
 
 
 class TestSemgrepRulesParsing(UnitTestCase):
@@ -331,6 +363,32 @@ class TestSemgrepRulesParsing(UnitTestCase):
 		results = _parse_semgrep_errors(errors)
 		self.assertEqual(len(results), 2)
 		self.assertTrue(all(r.result == "Error" for r in results))
+
+	@patch(f"{SEMGREP_RULES_MODULE}._semgrep_argv_prefix", return_value=["semgrep"])
+	@patch(f"{SEMGREP_RULES_MODULE}._run_scan")
+	def test_scan_command_limits_semgrep_to_one_job_and_capped_memory(self, run_scan, _prefix):
+		run_scan.return_value = subprocess.CompletedProcess([], 0, '{"results": [], "errors": []}', "")
+
+		run_semgrep_rules("/tmp/clone")
+
+		command = run_scan.call_args.args[0]
+		self.assertEqual(command[command.index("--jobs") + 1], "1")
+		self.assertEqual(command[command.index("--max-memory") + 1], "512")
+
+	@patch(f"{SEMGREP_RULES_MODULE}.SCAN_TIMEOUT_SECONDS", 1)
+	def test_scan_timeout_raises_and_kills_child_processes(self):
+		with tempfile.TemporaryDirectory() as clone_dir:
+			child_pid_file = os.path.join(clone_dir, "child.pid")
+			command = ["sh", "-c", f"sleep 30 & echo $! > {child_pid_file}; wait"]
+
+			with self.assertRaises(subprocess.TimeoutExpired):
+				_run_scan(command, clone_dir)
+
+			with open(child_pid_file) as file:
+				child_pid = int(file.read())
+			time.sleep(0.2)
+			with self.assertRaises(ProcessLookupError):
+				os.kill(child_pid, 0)
 
 	def test_severity_mapping_covers_all_levels(self):
 		expected_mapping = {

@@ -2,6 +2,7 @@
 # See license.txt
 
 import datetime
+import json
 from unittest.mock import MagicMock, Mock, call, patch
 
 import frappe
@@ -51,6 +52,7 @@ class TestAPISite(FrappeTestCase):
 		self.team.save()
 
 		self.domain = frappe.db.get_single_value("Press Settings", "domain")
+		self.plan = create_test_plan("Site").name
 
 	def tearDown(self):
 		frappe.db.rollback()
@@ -114,6 +116,45 @@ class TestAPISite(FrappeTestCase):
 		self.assertEqual(created_site.team, self.team.name)
 		self.assertEqual(created_site.bench, bench.name)
 		self.assertEqual(created_site.status, "Pending")
+
+	@patch("press.press.doctype.site.site.Site.sync_apps", new=Mock())
+	def test_new_site_on_dedicated_server_becomes_active_on_a_dedicated_plan_without_a_rate_limit(self):
+		from press.api.site import new
+
+		app = create_test_app()
+		server = create_test_server(team=self.team.name)
+		create_test_plan("Site", cpu_time=10, dedicated_server_plan=True)
+		shared_plan = create_test_plan("Site", cpu_time=2, private_benches=True)
+		group = create_test_release_group([app], user=self.team.user, servers=[server.name])
+		create_test_bench(group=group, server=server.name)
+		frappe.set_user(self.team.user)
+
+		with fake_agent_job(
+			{
+				"New Site": {"status": "Success"},
+				"Update Site Configuration": {"status": "Success"},
+				"Add Site to Upstream": {"status": "Success"},
+			}
+		):
+			new(
+				{
+					"name": "dedicated-site",
+					"version": group.version,
+					"plan": shared_plan.name,
+					"apps": [app.name],
+					"cluster": server.cluster,
+					"domain": self.domain,
+					"server": server.name,
+				}
+			)
+			poll_pending_jobs()
+
+		site = frappe.get_last_doc("Site", {"subdomain": "dedicated-site"})
+		new_site_job = frappe.get_last_doc("Agent Job", {"job_type": "New Site", "site": site.name})
+		self.assertEqual(site.status, "Active")
+		self.assertTrue(frappe.db.get_value("Site Plan", site.plan, "dedicated_server_plan"))
+		self.assertEqual(json.loads(site.config)["rate_limit"], {})
+		self.assertEqual(json.loads(new_site_job.request_data)["config"]["rate_limit"], {})
 
 	@patch.object(AgentJob, "enqueue_http_request", new=Mock())
 	def test_creating_new_site_with_customized_site_plan_should_allow_only_specified_apps(
@@ -319,7 +360,7 @@ class TestAPISite(FrappeTestCase):
 		bench = create_test_bench()
 		group = frappe.get_last_doc("Release Group", {"name": bench.group})
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name)
+		site = create_test_site(bench=bench.name, subscription_plan=self.plan)
 		site.reload()
 		site_details = get(site.name)
 		self.assertEqual(site_details["name"], site.name)
@@ -396,7 +437,7 @@ class TestAPISite(FrappeTestCase):
 
 		self._setup_site_update()
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=self.bench1.name)
+		site = create_test_site(bench=self.bench1.name, subscription_plan=self.plan)
 		out = check_for_updates(site.name)
 		self.assertEqual(out["update_available"], True)
 
@@ -407,7 +448,7 @@ class TestAPISite(FrappeTestCase):
 		bench = create_test_bench()
 
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name)
+		site = create_test_site(bench=bench.name, subscription_plan=self.plan)
 		out = check_for_updates(site.name)
 		self.assertEqual(out["update_available"], False)
 
@@ -421,7 +462,7 @@ class TestAPISite(FrappeTestCase):
 		bench = create_test_bench(group=group)
 
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name)
+		site = create_test_site(bench=bench.name, subscription_plan=self.plan)
 		out = installed_apps(site.name)
 		self.assertEqual(len(out), 2)
 		self.assertEqual(out[0]["name"], group.apps[0].source)
@@ -443,7 +484,7 @@ class TestAPISite(FrappeTestCase):
 		create_test_bench(group=group2, server=bench.server)  # app3 shouldn't show in available_apps
 
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name, apps=[app1.name])
+		site = create_test_site(bench=bench.name, apps=[app1.name], subscription_plan=self.plan)
 		out = available_apps(site.name)
 		self.assertEqual(len(out), 1)
 		self.assertEqual(out[0]["name"], group.apps[1].source)
@@ -458,6 +499,9 @@ class TestAPISite(FrappeTestCase):
 		victim_site = create_test_site(team=victim_team.name)
 		victim_backup = create_test_site_backup(site=victim_site.name)
 		frappe.set_user(self.team.user)
+		# protected loads the team with get_doc, so load it before get_doc is faked
+		frappe.local._current_team = None
+		frappe.local.team()
 
 		def fake_get_doc(doctype, name):
 			self.assertEqual(doctype, "Remote File")
@@ -502,7 +546,7 @@ class TestAPISite(FrappeTestCase):
 		bench = create_test_bench(group=group)
 
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name, apps=[app.name])
+		site = create_test_site(bench=bench.name, apps=[app.name], subscription_plan=self.plan)
 		with fake_agent_job("Install App on Site", "Success"):
 			install_app(site.name, app2.name)
 			mock_get_site_apps.return_value = [app.name, app2.name]
@@ -511,7 +555,7 @@ class TestAPISite(FrappeTestCase):
 		self.assertEqual(len(site.apps), 2)
 		self.assertEqual(site.status, "Active")
 
-		site = create_test_site(bench=bench.name, apps=[app.name])
+		site = create_test_site(bench=bench.name, apps=[app.name], subscription_plan=self.plan)
 		with fake_agent_job("Install App on Site", "Failure"):
 			install_app(site.name, app2.name)
 			mock_get_site_apps.return_value = [app.name]
@@ -530,7 +574,7 @@ class TestAPISite(FrappeTestCase):
 		bench = create_test_bench(group=group)
 
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name, apps=[app.name, app2.name])
+		site = create_test_site(bench=bench.name, apps=[app.name, app2.name], subscription_plan=self.plan)
 		with fake_agent_job("Uninstall App from Site", "Success"):
 			uninstall_app(site.name, app2.name)
 			mock_get_site_apps.return_value = [app.name]
@@ -540,7 +584,7 @@ class TestAPISite(FrappeTestCase):
 		self.assertEqual(len(site.apps), 1)
 		self.assertEqual(site.status, "Active")
 
-		site = create_test_site(bench=bench.name, apps=[app.name, app2.name])
+		site = create_test_site(bench=bench.name, apps=[app.name, app2.name], subscription_plan=self.plan)
 		with fake_agent_job("Uninstall App from Site", "Failure"):
 			uninstall_app(site.name, app2.name)
 			mock_get_site_apps.return_value = [app.name, app2.name]
@@ -561,7 +605,7 @@ class TestAPISite(FrappeTestCase):
 		bench = create_test_bench(group=group)
 
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name, apps=[app.name, app2.name])
+		site = create_test_site(bench=bench.name, apps=[app.name, app2.name], subscription_plan=self.plan)
 		database = create_test_remote_file(site.name).name
 		public = create_test_remote_file(site.name).name
 		private = create_test_remote_file(site.name).name
@@ -607,7 +651,7 @@ insights 0.8.3	    HEAD
 		bench = create_test_bench(group=group)
 
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name, apps=[app.name, app2.name])
+		site = create_test_site(bench=bench.name, apps=[app.name, app2.name], subscription_plan=self.plan)
 		database = create_test_remote_file(site.name).name
 		public = create_test_remote_file(site.name).name
 		private = create_test_remote_file(site.name).name
@@ -637,6 +681,115 @@ insights 0.8.3	    HEAD
 
 	@patch.object(RemoteFile, "exists", new=Mock(return_value=True))
 	@patch.object(RemoteFile, "download_link", new="http://test.com")
+	def test_restore_of_deactivated_site_turns_off_maintenance_mode_and_activates_it_on_proxy(self):
+		from press.api.site import restore
+
+		bench = create_test_bench(group=create_test_release_group([create_test_app()]))
+		frappe.set_user(self.team.user)
+		site = create_test_site(bench=bench.name, subscription_plan=self.plan)
+		database = create_test_remote_file(site.name).name
+		with fake_agent_job(
+			{
+				"Update Site Configuration": {"status": "Success"},
+				"Update Site Status": {"status": "Success"},
+				"Restore Site": {"status": "Success", "data": frappe._dict(output="frappe 15.0.0-dev HEAD")},
+			}
+		):
+			site.deactivate()
+			site.save()
+			restore(site.name, {"database": database})
+			poll_pending_jobs()
+
+		site.reload()
+		self.assertEqual(site.status, "Active")
+		self.assertEqual(site.get_config_value_for_key("maintenance_mode"), 0)
+		proxy_statuses = frappe.get_all(
+			"Agent Job",
+			{"job_type": "Update Site Status", "site": site.name},
+			pluck="request_data",
+			order_by="creation asc",
+		)
+		self.assertEqual(
+			[json.loads(data)["status"] for data in proxy_statuses], ["deactivated", "activated"]
+		)
+
+	@patch.object(RemoteFile, "exists", new=Mock(return_value=True))
+	@patch.object(RemoteFile, "download_link", new="http://test.com")
+	def test_restore_of_suspended_site_by_support_keeps_it_suspended_and_unbilled(self):
+		from press.api.site import restore
+
+		bench = create_test_bench(group=create_test_release_group([create_test_app()]))
+		site = create_test_site(bench=bench.name, subscription_plan=create_test_plan("Site").name)
+		subscription = {"document_type": "Site", "document_name": site.name}
+		database = create_test_remote_file(site.name).name
+		with fake_agent_job(
+			{
+				"Update Site Configuration": {"status": "Success"},
+				"Update Site Status": {"status": "Success"},
+				"Restore Site": {"status": "Success", "data": frappe._dict(output="frappe 15.0.0-dev HEAD")},
+			}
+		):
+			site.suspend()
+			site.save()
+			restore(site.name, {"database": database})
+			self.assertTrue(frappe.db.get_value("Subscription", subscription, "enabled"))
+			poll_pending_jobs()
+
+		site.reload()
+		self.assertEqual(site.status, "Suspended")
+		self.assertEqual(site.get_config_value_for_key("maintenance_mode"), 1)
+		self.assertFalse(frappe.db.get_value("Subscription", subscription, "enabled"))
+		proxy_statuses = frappe.get_all(
+			"Agent Job",
+			{"job_type": "Update Site Status", "site": site.name},
+			pluck="request_data",
+		)
+		self.assertEqual([json.loads(data)["status"] for data in proxy_statuses], ["suspended"])
+
+	def test_restore_that_never_reached_the_server_keeps_a_deactivated_site_inactive(self):
+		from press.press.doctype.site.site import process_restore_job_update
+
+		bench = create_test_bench(group=create_test_release_group([create_test_app()]))
+		site = create_test_site(bench=bench.name)
+		with fake_agent_job(
+			{
+				"Update Site Configuration": {"status": "Success"},
+				"Update Site Status": {"status": "Success"},
+			}
+		):
+			site.deactivate()
+			site.save()
+		site.db_set("status", "Pending")  # as restore_site does
+
+		process_restore_job_update(frappe._dict(site=site.name, status="Delivery Failure"))
+
+		self.assertEqual(frappe.db.get_value("Site", site.name, "status"), "Inactive")
+
+	def test_restore_that_never_reached_the_server_keeps_a_suspended_site_suspended_and_unbilled(self):
+		from press.press.doctype.site.site import process_restore_job_update
+
+		bench = create_test_bench(group=create_test_release_group([create_test_app()]))
+		site = create_test_site(bench=bench.name, subscription_plan=create_test_plan("Site").name)
+		subscription = {"document_type": "Site", "document_name": site.name}
+		with fake_agent_job(
+			{
+				"Update Site Configuration": {"status": "Success"},
+				"Update Site Status": {"status": "Success"},
+			}
+		):
+			site.suspend()
+			site.save()
+		site.status = "Pending"  # as restore_site does
+		site.save()
+		self.assertTrue(frappe.db.get_value("Subscription", subscription, "enabled"))
+
+		process_restore_job_update(frappe._dict(site=site.name, status="Delivery Failure"))
+
+		self.assertEqual(frappe.db.get_value("Site", site.name, "status"), "Suspended")
+		self.assertFalse(frappe.db.get_value("Subscription", subscription, "enabled"))
+
+	@patch.object(RemoteFile, "exists", new=Mock(return_value=True))
+	@patch.object(RemoteFile, "download_link", new="http://test.com")
 	@patch("press.press.doctype.site.site.marketplace_app_hook")
 	def test_restore_job_runs_marketplace_hooks_for_apps_found_in_backup(
 		self, mock_marketplace_app_hook: Mock
@@ -652,7 +805,7 @@ insights 0.8.3	    HEAD
 		bench = create_test_bench(group=group)
 
 		frappe.set_user(self.team.user)
-		site = create_test_site(bench=bench.name, apps=[app.name, app2.name])
+		site = create_test_site(bench=bench.name, apps=[app.name, app2.name], subscription_plan=self.plan)
 		database = create_test_remote_file(site.name).name
 		public = create_test_remote_file(site.name).name
 		private = create_test_remote_file(site.name).name
@@ -743,7 +896,7 @@ erpnext 0.8.3	    HEAD
 		self.assertEqual(site.status, "Active")
 
 	def test_version_upgrade_api_upgrades_site(self):
-		from press.api.site import get_private_groups_for_upgrade, version_upgrade
+		from press.api.version_upgrade import version_upgrade
 		from press.press.doctype.site_update.site_update import process_update_site_job_update
 
 		app = create_test_app()
@@ -771,13 +924,6 @@ erpnext 0.8.3	    HEAD
 		create_test_bench(group=v15_group, server=server.name)
 		site = create_test_site(bench=v14_bench.name)
 
-		self.assertEqual(
-			get_private_groups_for_upgrade(site.name, v14_group.version),
-			[
-				{"name": v15_group.name, "title": v15_group.title},
-			],
-		)
-
 		with fake_agent_job(
 			"Update Site Migrate",
 			"Success",
@@ -799,6 +945,37 @@ erpnext 0.8.3	    HEAD
 		site.reload()
 		site_version = frappe.db.get_value("Release Group", site.group, "version")
 		self.assertEqual(site_version, v15_group.version)
+
+	def test_private_bench_for_site_upgrade_keeps_the_app_order_of_the_current_group(self):
+		from press.api.site import create_private_bench_for_site_upgrade
+
+		frappe_app = create_test_app()
+		erpnext = create_test_app("erpnext", "ERPNext")
+		custom_app = create_test_app("custom_app", "Custom App")
+		group = create_test_release_group([frappe_app, erpnext, custom_app])
+		# The child doctype sorts by modified desc, so a newer row moves ahead of erpnext
+		frappe.db.set_value(
+			"Release Group App", group.apps[2].name, "modified", frappe.utils.add_days(None, 1)
+		)
+		site = create_test_site(bench=create_test_bench(group=group).name)
+
+		compatible_sources = {app.app: app.source for app in group.apps}
+		with (
+			patch(
+				"press.api.site.get_compatible_public_apps_and_sources", return_value=({}, compatible_sources)
+			),
+			patch(
+				"press.press.doctype.release_group.release_group.new_release_group",
+				side_effect=Exception("stop before the deploy"),
+			) as new_release_group,
+			self.assertRaises(frappe.ValidationError),
+		):
+			create_private_bench_for_site_upgrade(site.name, group.version, "Next version")
+
+		self.assertEqual(
+			[app["app"] for app in new_release_group.call_args.kwargs["apps"]],
+			["frappe", "erpnext", "custom_app"],
+		)
 
 	@patch(
 		"press.press.doctype.agent_job.agent_job.process_site_migration_job_update",
@@ -868,8 +1045,125 @@ erpnext 0.8.3	    HEAD
 	def test_update_config(self):
 		pass
 
-	def test_get_upload_link(self):
-		pass
+	def test_uploaded_backup_info_rejects_path_outside_team_prefix(self):
+		from press.api.site import uploaded_backup_info
+		from press.press.doctype.remote_file.remote_file import get_team_prefix
+
+		frappe.db.set_single_value("Press Settings", "remote_uploads_bucket", "test-remote-uploads")
+		frappe.set_user(self.team.user)
+
+		with self.assertRaises(frappe.PermissionError) as context:
+			uploaded_backup_info(
+				file="database.sql.gz",
+				path=f"{get_team_prefix('victim@example.com')}/1_2/database.sql.gz",
+				type="application/x-gzip",
+				size=1024,
+			)
+
+		self.assertIn("is not under this team's upload prefix", str(context.exception))
+
+	def test_uploaded_backup_info_accepts_path_under_own_prefix(self):
+		from press.api.site import uploaded_backup_info
+		from press.press.doctype.remote_file.remote_file import get_team_prefix
+
+		frappe.db.set_single_value("Press Settings", "remote_uploads_bucket", "test-remote-uploads")
+		frappe.set_user(self.team.user)
+
+		file_path = f"{get_team_prefix(self.team.name)}/1_2/database.sql.gz"
+		name = uploaded_backup_info(
+			file="database.sql.gz", path=file_path, type="application/x-gzip", size=1024
+		)
+
+		self.assertEqual(frappe.db.get_value("Remote File", name, "file_path"), file_path)
+
+	def test_uploaded_backup_info_rejects_url_that_fails_the_url_check(self):
+		from press.api.site import uploaded_backup_info
+		from press.utils.test_ssrf import resolve_to
+
+		frappe.set_user(self.team.user)
+		with (
+			patch("press.utils.ssrf.socket.getaddrinfo", return_value=resolve_to("10.0.0.5")),
+			self.assertRaisesRegex(frappe.ValidationError, "private or internal"),
+		):
+			uploaded_backup_info(
+				file="config.json", url="http://files.example.com/config.json", type="config"
+			)
+
+	def test_get_backup_links_shows_a_generic_message_when_the_fetch_fails(self):
+		"""The full error goes to the log."""
+		from press.api.site import get_backup_links
+		from press.utils.test_ssrf import resolve_to
+
+		frappe.set_user(self.team.user)
+		with (
+			patch("press.utils.ssrf.socket.getaddrinfo", return_value=resolve_to("127.0.0.1")),
+			patch("requests.adapters.HTTPAdapter.send") as send,
+			# log_error re-raises in tests
+			patch("press.api.site.log_error") as log_error,
+			self.assertRaises(frappe.ValidationError) as context,
+		):
+			get_backup_links("http://site.example.com", "user@example.com", "password")
+
+		send.assert_not_called()
+		log_error.assert_called_once()
+		self.assertEqual(
+			str(context.exception),
+			"Could not fetch backups from the site. Please check the site URL and try again.",
+		)
+
+	def test_new_site_rejects_backup_of_another_team_for_dashboard_user(self):
+		from press.api.site import validate_files_for_new_site
+
+		other_team = create_test_press_admin_team()
+		remote_file = create_test_remote_file(file_path="somewhere/database.sql.gz")
+		frappe.db.set_value("Remote File", remote_file.name, "team", other_team.name)
+
+		frappe.set_user(self.team.user)
+		with self.assertRaises(frappe.PermissionError) as context:
+			validate_files_for_new_site({"database": remote_file.name}, self.team.name)
+
+		self.assertIn("does not belong to site's team", str(context.exception))
+
+	def test_new_site_allows_backup_of_another_team_for_system_user(self):
+		"""Site Replication runs from desk, under the operator's own team."""
+		from press.api.site import validate_files_for_new_site
+
+		other_team = create_test_press_admin_team()
+		remote_file = create_test_remote_file(file_path="somewhere/database.sql.gz")
+		frappe.db.set_value("Remote File", remote_file.name, "team", other_team.name)
+
+		frappe.set_user("Administrator")
+		validate_files_for_new_site({"database": remote_file.name}, self.team.name)
+
+	def test_restore_rejects_remote_file_with_no_team(self):
+		"""A file with no team has no owner to check against."""
+		from press.api.site import restore
+
+		site = create_test_site(team=self.team.name)
+		remote_file = create_test_remote_file(file_path="somewhere/database.sql.gz")
+		frappe.db.set_value("Remote File", remote_file.name, "team", None)
+
+		frappe.set_user(self.team.user)
+		with self.assertRaises(frappe.PermissionError) as context:
+			restore(site.name, {"database": remote_file.name})
+
+		self.assertIn("does not belong to site's team", str(context.exception))
+		self.assertFalse(frappe.db.get_value("Site", site.name, "remote_database_file"))
+
+	def test_restore_rejects_remote_file_of_another_team(self):
+		from press.api.site import restore
+
+		other_team = create_test_press_admin_team()
+		site = create_test_site(team=self.team.name)
+		remote_file = create_test_remote_file(file_path="somewhere/database.sql.gz")
+		frappe.db.set_value("Remote File", remote_file.name, "team", other_team.name)
+
+		frappe.set_user(self.team.user)
+		with self.assertRaises(frappe.PermissionError) as context:
+			restore(site.name, {"database": remote_file.name})
+
+		self.assertIn("does not belong to site's team", str(context.exception))
+		self.assertFalse(frappe.db.get_value("Site", site.name, "remote_database_file"))
 
 	def test_archive_site_job_with_backup_step_failed_and_archive_skipped_doesnt_archive_site(self):
 		site = create_test_site()
@@ -1115,8 +1409,8 @@ class TestAPISiteDomain(FrappeTestCase):
 		self.assertTrue(frappe.db.exists("Site Domain", {"site": site.name, "domain": "example.com"}))
 
 
-class TestCheckWarrantyRestrictions(FrappeTestCase):
-	"""Tests for _check_warranty_restrictions.
+class TestValidateWarrantyChange(FrappeTestCase):
+	"""Tests for _validate_warranty_change.
 
 	Enabling support is gated only by the server quota (it consumes a slot) and is
 	allowed irrespective of the cooldown, so a site can reclaim a free slot any
@@ -1125,7 +1419,7 @@ class TestCheckWarrantyRestrictions(FrappeTestCase):
 	"""
 
 	def _check(self, *, current_supported, new_supported, quota_available=0, cooldown_active=False):
-		from press.api.site import _check_warranty_restrictions
+		from press.api.site import _validate_warranty_change
 
 		now = datetime.datetime.now()
 		next_change = now + datetime.timedelta(days=1) if cooldown_active else now
@@ -1143,7 +1437,7 @@ class TestCheckWarrantyRestrictions(FrappeTestCase):
 				return_value={"available": quota_available},
 			),
 		):
-			_check_warranty_restrictions(
+			_validate_warranty_change(
 				site="test-site.frappe.cloud",
 				server="test-server",
 				new_plan="test-plan",

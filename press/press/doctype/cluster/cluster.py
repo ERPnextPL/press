@@ -18,7 +18,6 @@ import pydo
 from frappe.model.document import Document
 from frappe.query_builder import Criterion
 from frappe.query_builder.functions import Count, Sum
-from frappe.utils.caching import redis_cache
 from hcloud import APIException, Client
 from hcloud.firewalls.domain import FirewallRule as HetznerFirewallRule
 from hcloud.networks.domain import NetworkSubnet
@@ -74,6 +73,7 @@ class Cluster(Document):
 		availability_zone: DF.Data | None
 		aws_access_key_id: DF.Data | None
 		aws_secret_access_key: DF.Password | None
+		backup_bucket: DF.Link
 		beta: DF.Check
 		by_default_select_unified_mode: DF.Check
 		cidr_block: DF.Data | None
@@ -99,6 +99,7 @@ class Cluster(Document):
 		hetzner_api_token: DF.Password | None
 		hybrid: DF.Check
 		image: DF.AttachImage | None
+		mariadb_monitor_password: DF.Password | None
 		monitoring_password: DF.Password | None
 		nat_security_group_id: DF.Data | None
 		network_acl_id: DF.Data | None
@@ -176,6 +177,7 @@ class Cluster(Document):
 	def validate(self):
 		self.validate_flush_table_execution_hour()
 		self.validate_monitoring_password()
+		self.validate_mariadb_monitor_password()
 		self.validate_cidr_block()
 		if self.cloud_provider == "AWS EC2":
 			self.validate_aws_credentials()
@@ -695,6 +697,35 @@ class Cluster(Document):
 	def validate_monitoring_password(self):
 		if not self.monitoring_password:
 			self.monitoring_password = frappe.generate_hash()
+
+	def validate_mariadb_monitor_password(self):
+		if not self.mariadb_monitor_password:
+			self.mariadb_monitor_password = frappe.generate_hash(length=32)
+
+	@frappe.whitelist(methods=["POST"])
+	def rotate_mariadb_monitor_password(self):
+		frappe.enqueue_doc(
+			self.doctype,
+			self.name,
+			"_rotate_mariadb_monitor_password",
+			queue="long",
+			timeout=7200,
+			enqueue_after_commit=True,
+		)
+
+	def _rotate_mariadb_monitor_password(self):
+		"""ProxySQL health checks fail between the two steps, so run them back to back."""
+		from press.press.doctype.database_server.database_server import DatabaseServer
+		from press.press.doctype.proxy_server.proxy_server import ProxyServer
+
+		for name in frappe.get_all(
+			"Database Server", {"cluster": self.name, "status": "Active", "is_primary": 1}, pluck="name"
+		):
+			DatabaseServer("Database Server", name)._update_mariadb_monitor_password()
+		for name in frappe.get_all(
+			"Proxy Server", {"cluster": self.name, "status": "Active", "is_proxysql_setup": 1}, pluck="name"
+		):
+			ProxyServer("Proxy Server", name)._setup_proxysql_monitor()
 
 	def provision_on_aws_ec2(self):
 		client = self.get_aws_client()
@@ -1553,33 +1584,24 @@ class Cluster(Document):
 			return results
 		return True
 
-	@redis_cache(ttl=60 * 60 * 24)
-	def _get_hetzner_server_id_name_map(self) -> dict[str, int]:
-		return {st.name: st.id for st in self.get_hetzner_client().server_types.get_all()}
+	def _get_hetzner_available_machine_types(self) -> set[str]:
+		cache_key = f"hetzner_available_machine_types:{self.name}"
+		available_machine_types = frappe.cache.get_value(cache_key, expires=True)
+		if available_machine_types is None:
+			available_machine_types = {
+				server_type.name
+				for server_type in self.get_hetzner_client().server_types.get_all()
+				for offering in server_type.locations
+				if offering.location.name == self.region and offering.available
+			}
+			frappe.cache.set_value(cache_key, available_machine_types, expires_in_sec=60 * 60)
+		return available_machine_types
 
 	def _check_hetzner_machine_availability(self, machine_type: str | list) -> bool | dict[str, bool]:
-		client = self.get_hetzner_client()
-		machine_type_id_map = self._get_hetzner_server_id_name_map()
-
-		datacenters = client.datacenters.get_all()
-		datacenters = [dc for dc in datacenters if dc.location.name == self.region]
-		available_machine_ids = []
-		for dc in datacenters:
-			for st in dc.server_types.available:
-				available_machine_ids.append(st.id)
-
-		# For a single machine type, return a boolean to preserve the original behavior.
+		available_machine_types = self._get_hetzner_available_machine_types()
 		if isinstance(machine_type, str):
-			machine_id = machine_type_id_map.get(machine_type)
-			return machine_id in available_machine_ids
-
-		# For a list of machine types, return a mapping of name -> availability.
-		results: dict[str, bool] = {}
-		for m in machine_type:
-			# If a machine type was not resolved earlier, treat it as unavailable.
-			machine_id = machine_type_id_map.get(m)
-			results[m] = machine_id in available_machine_ids
-		return results
+			return machine_type in available_machine_types
+		return {m: m in available_machine_types for m in machine_type}
 
 	@frappe.whitelist()
 	def check_machine_availability(
@@ -2119,6 +2141,7 @@ class Cluster(Document):
 		kms_key_id: str | None = None,
 		is_secondary: bool = False,
 		primary: str | None = None,
+		public: bool = False,
 	) -> tuple[BaseServer | MonitorServer | LogServer, PressJob]:
 		"""Creates a server for the cluster
 
@@ -2224,6 +2247,11 @@ class Cluster(Document):
 
 		if create_subscription:
 			server.plan = plan.name
+
+		# Server.on_update syncs the public flag to the linked Database Server.
+		if public and doctype == "Server":
+			server.public = True
+			server.has_docker_volume = self.cloud_provider == "Hetzner"
 
 		server.save()
 

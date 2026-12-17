@@ -146,12 +146,6 @@ export default {
 						},
 					});
 				},
-				onError: (error) => {
-					this.$pulse?.capture('trial_create_site_failed', {
-						product: this.productId,
-						error: error?.messages?.join('\n') || error?.message,
-					});
-				},
 			};
 		},
 	},
@@ -175,15 +169,6 @@ export default {
 		this.$pulse?.capture('trial_setup_viewed', {
 			product: this.productId,
 		});
-		this.email = localStorage.getItem('login_email');
-		if (window.posthog?.__loaded) {
-			window.posthog.identify(this.email || window.posthog.get_distinct_id(), {
-				app: 'frappe_cloud',
-				action: 'login_signup',
-			});
-
-			window.posthog.startSessionRecording();
-		}
 	},
 	methods: {
 		async createSite() {
