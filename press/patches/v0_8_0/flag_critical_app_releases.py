@@ -1,6 +1,6 @@
 import frappe
 
-from press.press.doctype.app_release.app_release import CRITICAL_RELEASE_RE
+from press.press.doctype.app_release.app_release import CRITICAL_RELEASE_RE, is_critical_message
 
 
 def execute():
@@ -11,7 +11,7 @@ def execute():
 		fields=["name", "message"],
 	)
 	for release in releases:
-		if CRITICAL_RELEASE_RE.search(release.message):
+		if is_critical_message(release.message):
 			frappe.db.set_value("App Release", release.name, "is_critical", 1, update_modified=False)
 
 	for tag in frappe.get_all("App Tag", fields=["tag", "hash"]):

@@ -42,14 +42,40 @@ class AppReleasePair(TypedDict):
 
 
 CRITICAL_RELEASE_RE = re.compile(
-	r"security|critical|vulnerab\w*|cve-\d+|krytyczn\w*|bezpiecze\w*",
+	r"security|vulnerab\w*|cve-\d+|krytyczn\w*|bezpiecze\w*",
 	re.IGNORECASE,
 )
+# Commit types that never ship a fix to running sites (docs, CI, release bumps, ...)
+NON_FUNCTIONAL_COMMIT_RE = re.compile(r"^(docs|ci|chore|test|tests|style|build)(\(.*?\))?!?:", re.IGNORECASE)
 VERSION_ASSIGNMENT_RE = re.compile(r"""^__version__\s*=\s*['"]([^'"]+)['"]""", re.MULTILINE)
 
 
+# `chore(release)` commits carry the whole changelog in the body. Only explicit security entries count there.
+RELEASE_COMMIT_RE = re.compile(r"^chore(\(release\))?:\s*(release|bumped)", re.IGNORECASE)
+RELEASE_NOTES_SECURITY_RE = re.compile(
+	r"\bsecurity:|\(security\)|\bcve-\d+|\bxss\b|security fix(es)?",
+	re.IGNORECASE,
+)
+
+
+def is_critical_message(message: str | None) -> bool:
+	"""True if the commit subject looks like a security / critical fix.
+
+	Only the subject is checked (merge commits are skipped to the first real line),
+	so changelogs and long bodies do not trigger it, nor docs / CI / chore commits."""
+	lines = (message or "").splitlines()
+	for line in lines:
+		line = line.strip()
+		if not line or line.lower().startswith("merge "):
+			continue
+		if RELEASE_COMMIT_RE.match(line):
+			return any(RELEASE_NOTES_SECURITY_RE.search(body_line) for body_line in lines)
+		return not NON_FUNCTIONAL_COMMIT_RE.match(line) and bool(CRITICAL_RELEASE_RE.search(line))
+	return False
+
+
 def is_critical_text(*texts: str | None) -> bool:
-	"""True if the commit message or tag looks like a security / critical release."""
+	"""True if a tag name looks like a security / critical release."""
 	return any(text and CRITICAL_RELEASE_RE.search(text) for text in texts)
 
 
@@ -143,7 +169,7 @@ class AppRelease(Document):
 
 	def set_critical_from_message(self):
 		"""Only ever turns the flag on, so a manual selection by an admin is kept."""
-		if not self.is_critical and is_critical_text(self.message):
+		if not self.is_critical and is_critical_message(self.message):
 			self.is_critical = True
 
 	def set_version_from_clone(self):
