@@ -279,10 +279,11 @@ const handleAgentJobUpdate = (data) => {
 	if (job?.doc) job.doc = { ...job.doc, ...data }
 }
 
+// Re-run when the status changes, as jobs can exist before the pipeline goes live
 watch(
-	() => agentJobIds?.value,
-	(ids: string[]) => {
-		if (props.deployview || !ids || pipeline?.doc?.status !== 'Running') {
+	() => [agentJobIds?.value, pipeline?.doc?.status],
+	([ids]: [string[]]) => {
+		if (props.deployview || !ids || !isLive()) {
 			return
 		}
 
