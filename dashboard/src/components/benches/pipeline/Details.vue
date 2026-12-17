@@ -100,7 +100,7 @@ const pipeline = props.deployview
 				if (statuses?.includes('Failure')) fetchSetErrs()
 
 				if (
-					['Pending', 'Running'].includes(data.status) &&
+					['Pending', 'Running', 'Retrying'].includes(data.status) &&
 					!wired.has(wiredId)
 				) {
 					socket.emit('doc_subscribe', 'Release Pipeline', props.id)
@@ -189,6 +189,10 @@ const dummyStages = ref([
 	{ label: 'Deploying', status: 'Pending' },
 ])
 
+// A build page has no pipeline, and a pipeline that retries still gets build updates
+const isLive = () =>
+	props.deployview || ['Running', 'Retrying'].includes(pipeline?.doc?.status)
+
 const handleDummyStage = (x) => {
 	if (!props.deployview) return
 
@@ -236,7 +240,7 @@ watch(
 				}
 			}
 
-			if (socket && !wired.has(id) && pipeline?.doc?.status === 'Running') {
+			if (socket && !wired.has(id) && isLive()) {
 				socket.emit('doc_subscribe', 'Deploy Candidate Build', id)
 
 				socket.on(`bench_deploy:${id}:steps`, (data) => {
@@ -257,7 +261,7 @@ watch(
 				})
 			}
 
-			if (pipeline?.doc?.status === 'Running') wired.add(id)
+			if (isLive()) wired.add(id)
 		})
 	},
 	{ immediate: true },
