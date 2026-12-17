@@ -3,6 +3,7 @@
 
 import contextlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -40,6 +41,41 @@ class AppReleasePair(TypedDict):
 	new: AppReleaseDict
 
 
+CRITICAL_RELEASE_RE = re.compile(
+	r"security|critical|vulnerab\w*|cve-\d+|krytyczn\w*|bezpiecze\w*",
+	re.IGNORECASE,
+)
+VERSION_ASSIGNMENT_RE = re.compile(r"""^__version__\s*=\s*['"]([^'"]+)['"]""", re.MULTILINE)
+
+
+def is_critical_text(*texts: str | None) -> bool:
+	"""True if the commit message or tag looks like a security / critical release."""
+	return any(text and CRITICAL_RELEASE_RE.search(text) for text in texts)
+
+
+def get_version_from_directory(directory: str, app: str) -> str | None:
+	"""Read the app version from `<app>/__init__.py` (`__version__`), then `pyproject.toml`.
+
+	Used for apps that do not publish versions as git tags."""
+	for package in dict.fromkeys((app, app.replace("-", "_"))):
+		init_file = os.path.join(directory, package, "__init__.py")
+		if os.path.isfile(init_file):
+			with contextlib.suppress(OSError, UnicodeDecodeError), open(init_file) as f:
+				if match := VERSION_ASSIGNMENT_RE.search(f.read()):
+					return match.group(1)
+
+	pyproject = os.path.join(directory, "pyproject.toml")
+	if os.path.isfile(pyproject):
+		with contextlib.suppress(OSError, tomli.TOMLDecodeError), open(pyproject, "rb") as f:
+			data = tomli.load(f)
+			version = data.get("project", {}).get("version") or (
+				data.get("tool", {}).get("poetry", {}).get("version")
+			)
+			if isinstance(version, str):
+				return version
+	return None
+
+
 class AppRelease(Document):
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
@@ -56,11 +92,13 @@ class AppRelease(Document):
 		code_server_url: DF.Text | None
 		hash: DF.Data
 		invalid_release: DF.Check
+		is_critical: DF.Check
 		invalidation_reason: DF.Code | None
 		message: DF.Code | None
 		output: DF.Code | None
 		public: DF.Check
 		source: DF.Link
+		version: DF.Data | None
 		status: DF.Literal["Draft", "Approved", "Awaiting Approval", "Rejected", "Yanked"]
 		team: DF.Link
 		timestamp: DF.Datetime | None
@@ -101,6 +139,17 @@ class AppRelease(Document):
 	def validate(self):
 		if not self.clone_directory:
 			self.set_clone_directory()
+		self.set_critical_from_message()
+
+	def set_critical_from_message(self):
+		"""Only ever turns the flag on, so a manual selection by an admin is kept."""
+		if not self.is_critical and is_critical_text(self.message):
+			self.is_critical = True
+
+	def set_version_from_clone(self):
+		if self.version or not self.clone_directory or not os.path.isdir(self.clone_directory):
+			return
+		self.version = get_version_from_directory(self.clone_directory, self.app)
 
 	def before_save(self):
 		# We are approving any app with the name raven, could even be a custom app with the name raven or any featured apps
@@ -221,6 +270,7 @@ class AppRelease(Document):
 		self._clone_repo()
 		self.cloned = True
 		self.validate_repo()
+		self.set_version_from_clone()
 		self.save(ignore_permissions=True)
 
 	def validate_repo(self):

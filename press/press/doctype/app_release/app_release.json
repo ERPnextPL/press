@@ -17,6 +17,8 @@
 		"message",
 		"validation_section",
 		"invalid_release",
+		"is_critical",
+		"version",
 		"invalidation_reason",
 		"clone_section",
 		"clone_directory",
@@ -27,6 +29,21 @@
 		"status"
 	],
 	"fields": [
+		{
+			"description": "Read from the repository files (__init__.py or pyproject.toml) after cloning. Used when the commit has no git tag.",
+			"fieldname": "version",
+			"fieldtype": "Data",
+			"label": "Version",
+			"read_only": 1
+		},
+		{
+			"default": "0",
+			"description": "Security or otherwise critical release. Exposed to Hosting as is_critical.",
+			"fieldname": "is_critical",
+			"fieldtype": "Check",
+			"in_standard_filter": 1,
+			"label": "Is Critical"
+		},
 		{
 			"fieldname": "hash",
 			"fieldtype": "Data",

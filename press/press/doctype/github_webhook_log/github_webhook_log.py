@@ -197,6 +197,15 @@ class GitHubWebhookLog(Document):
 			tag.insert()
 		except Exception:
 			log_error("App Tag Creation Error", payload=payload, doc=self)
+			return
+
+		self.mark_releases_critical_from_tag(tag)
+
+	def mark_releases_critical_from_tag(self, tag):
+		from press.press.doctype.app_release.app_release import is_critical_text
+
+		if is_critical_text(tag.tag):
+			frappe.db.set_value("App Release", {"hash": tag.hash}, "is_critical", 1)
 
 	@staticmethod
 	def clear_old_logs(days=30):

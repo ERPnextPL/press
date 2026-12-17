@@ -1469,6 +1469,14 @@ class ReleaseGroup(Document, TagHelpers):
 
 			for release in app.releases:
 				release.tag = get_app_tag(source.repository, source.repository_owner, release.hash)
+				if not release.version:
+					# Prefer the version read from the files, fall back to the tag
+					release.version = (release.tag or "").removeprefix("v") or None
+
+			current_version = None
+			if bench_app and bench_app.release:
+				current_version = frappe.db.get_value("App Release", bench_app.release, "version")
+			current_version = current_version or (current_tag or "").removeprefix("v") or None
 
 			next_hash = app.hash
 
@@ -1491,6 +1499,7 @@ class ReleaseGroup(Document, TagHelpers):
 						"branch": source.branch,
 						"current_hash": current_hash,
 						"current_tag": current_tag,
+						"current_version": current_version,
 						"current_release": bench_app.release if bench_app else None,
 						"releases": app.releases,
 						"next_release": app.release,
@@ -1571,6 +1580,8 @@ class ReleaseGroup(Document, TagHelpers):
 				AppRelease.hash,
 				AppRelease.message,
 				AppRelease.creation,
+				AppRelease.is_critical,
+				AppRelease.version,
 				(YankedAppRelease.hash.isnotnull()).as_("is_yanked"),
 			)
 			.orderby(AppRelease.creation, order=frappe.qb.desc)
@@ -1604,7 +1615,7 @@ class ReleaseGroup(Document, TagHelpers):
 				release = frappe.db.get_value(
 					"App Release",
 					rule["release"],
-					["name", "source", "public", "status", "hash", "message", "creation"],
+					["name", "source", "public", "status", "hash", "message", "creation", "is_critical", "version"],
 					as_dict=True,
 				)
 				release["is_yanked"] = False  # Mandatory releases cannot be yanked
