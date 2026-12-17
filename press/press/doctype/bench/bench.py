@@ -801,7 +801,7 @@ class Bench(Document):
 		Allocates workers and memory if required
 		"""
 		try:
-			max_gn, min_gn, max_bg, min_bg = frappe.db.get_values(
+			max_gn, min_gn, max_bg, min_bg, min_memory = frappe.db.get_values(
 				"Release Group",
 				self.group,
 				(
@@ -809,6 +809,7 @@ class Bench(Document):
 					"min_gunicorn_workers",
 					"max_background_workers",
 					"min_background_workers",
+					"min_bench_memory",
 				),
 			)[0]
 			self.gunicorn_workers = min(
@@ -849,6 +850,10 @@ class Bench(Document):
 					self.gunicorn_workers * gunicorn_memory + self.background_workers * bg_memory
 				)
 				self.memory_max = self.memory_high + gunicorn_memory + bg_memory
+				if min_memory and self.memory_max < min_memory:
+					# Release Group floor, so a fresh bench after a deploy doesn't fall below it
+					self.memory_max = min_memory
+					self.memory_high = max(min_memory - gunicorn_memory - bg_memory, 0)
 			self.memory_swap = self.memory_max * 2
 		else:
 			self.memory_high = 0

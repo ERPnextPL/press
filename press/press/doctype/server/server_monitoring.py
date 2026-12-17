@@ -15,6 +15,7 @@ from press.utils import log_error
 from press.utils.raven import send_raven_message
 
 RAVEN_SERVER_ALERTS_CHANNEL = "frappe-cloud-server-alerts"
+BENCH_CONTAINER_MEMORY_ALERT_RATIO = 0.9
 PROMETHEUS_REGEX_META_CHAR_PATTERN = re.compile(r"([\\.^$*+?()[\]{}|])")
 
 
@@ -438,3 +439,53 @@ def _open_public_server_pool_incident_exists(subject: str, cluster: str | None =
 	if cluster:
 		filters["cluster"] = cluster
 	return bool(frappe.db.exists("Incident", filters))
+
+
+def alert_on_bench_container_memory() -> None:
+	"""Alert in Raven when a bench container was OOM-killed in the last hour or its memory
+	is close to the container limit. Covers all benches, not only the ones on public servers.
+	"""
+	prometheus_connection = _get_public_server_pool_prometheus_connection()
+	if not prometheus_connection:
+		return
+	url, auth = prometheus_connection
+
+	selector = 'job="cadvisor", name=~"bench-.*"'
+	oom_query = f"sum by (instance, name) (increase(container_oom_events_total{{{selector}}}[65m])) > 0"
+	usage_query = (
+		f"sum by (instance, name) (avg_over_time(container_memory_working_set_bytes{{{selector}}}[15m]))"
+		f" / on (instance, name) "
+		f"(max by (instance, name) (container_spec_memory_limit_bytes{{{selector}}}) > 0)"
+		f" > {BENCH_CONTAINER_MEMORY_ALERT_RATIO}"
+	)
+
+	oom_results = _query_prometheus_vector(oom_query, url, auth)
+	usage_results = _query_prometheus_vector(usage_query, url, auth)
+
+	issues: dict[str, list[str]] = {}
+	for result in oom_results or []:
+		name = result.get("metric", {}).get("name")
+		with suppress(KeyError, TypeError, ValueError):
+			issues.setdefault(name, []).append(f"OOM events in the last hour: {round(float(result['value'][1]))}")
+	for result in usage_results or []:
+		name = result.get("metric", {}).get("name")
+		with suppress(KeyError, TypeError, ValueError):
+			issues.setdefault(name, []).append(f"Memory at {float(result['value'][1]) * 100:.1f}% of the limit")
+	issues.pop(None, None)
+
+	if not issues:
+		return
+
+	lines = [
+		f"**Bench Container Memory Alerts** - {len(issues)}",
+		"",
+		f"Thresholds: any OOM event in the last hour, memory > {BENCH_CONTAINER_MEMORY_ALERT_RATIO * 100:.0f}% of the limit (15 min average)",
+		"",
+		"| Bench | Issues |",
+		"| --- | --- |",
+	]
+	for name in sorted(issues):
+		cell = "<br>".join(_escape_markdown_table_cell(issue) for issue in issues[name])
+		lines.append(f"| {_escape_markdown_table_cell(name)} | {cell} |")
+
+	send_raven_message("\n".join(lines), RAVEN_SERVER_ALERTS_CHANNEL)

@@ -35,6 +35,7 @@
 		"automatic_worker_allocation_section",
 		"min_gunicorn_workers",
 		"min_background_workers",
+		"min_bench_memory",
 		"column_break_njfg",
 		"max_gunicorn_workers",
 		"max_background_workers",
@@ -280,6 +281,14 @@
 			"fieldname": "min_background_workers",
 			"fieldtype": "Int",
 			"label": "Min Background Workers",
+			"non_negative": 1
+		},
+		{
+			"default": "0",
+			"description": "Floor for the bench's Memory Max, applied when workers are auto-allocated. 0 disables the floor.",
+			"fieldname": "min_bench_memory",
+			"fieldtype": "Int",
+			"label": "Min Bench Memory (MB)",
 			"non_negative": 1
 		},
 		{ "fieldname": "column_break_njfg", "fieldtype": "Column Break" },

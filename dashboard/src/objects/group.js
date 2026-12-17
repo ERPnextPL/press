@@ -39,6 +39,7 @@ export default {
 		removeApp: 'remove_app',
 		changeAppBranch: 'change_app_branch',
 		fetchLatestAppUpdates: 'fetch_latest_app_update',
+		fetchAllLatestAppUpdates: 'fetch_latest_app_updates',
 		deleteConfig: 'delete_config',
 		updateConfig: 'update_config',
 		updateEnvironmentVariable: 'update_environment_variable',
@@ -401,10 +402,10 @@ export default {
 							slots: {
 								prefix: icon(LucideHardDriveDownload),
 							},
-							loading: releaseGroup.fetchLatestAppUpdates.loading,
-							disabled: releaseGroup.fetchLatestAppUpdates.loading,
+							loading: releaseGroup.fetchAllLatestAppUpdates.loading,
+							disabled: releaseGroup.fetchAllLatestAppUpdates.loading,
 							onClick() {
-								if (releaseGroup.fetchLatestAppUpdates.loading) {
+								if (releaseGroup.fetchAllLatestAppUpdates.loading) {
 									return;
 								}
 
@@ -417,13 +418,41 @@ export default {
 									return;
 								}
 
-								const fetchAllPromise = (async () => {
-									for (const app of appRows) {
-										await releaseGroup.fetchLatestAppUpdates.submit({
-											app: app.name,
+								const fetchAllPromise = new Promise((resolve, reject) => {
+									const event = 'release_group_app_updates_fetched';
+									const socket = window.$socket;
+									let timer;
+									const cleanup = () => {
+										clearTimeout(timer);
+										socket.off(event, onDone);
+									};
+									const onDone = (data) => {
+										if (data.release_group !== releaseGroup.name) return;
+										cleanup();
+										if (data.failed?.length) {
+											reject(
+												new Error(
+													`Failed to fetch updates for: ${data.failed.join(', ')}`,
+												),
+											);
+										} else {
+											resolve(data);
+										}
+									};
+									socket.on(event, onDone);
+									// in case the socket event never arrives
+									timer = setTimeout(() => {
+										cleanup();
+										reject(new Error('Timed out waiting for updates to be fetched'));
+									}, 5 * 60 * 1000);
+
+									releaseGroup.fetchAllLatestAppUpdates
+										.submit()
+										.catch((e) => {
+											cleanup();
+											reject(e);
 										});
-									}
-								})();
+								});
 
 								toast.promise(fetchAllPromise, {
 									loading: 'Fetching latest updates for all apps...',

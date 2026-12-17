@@ -365,6 +365,43 @@ class TestBench(FrappeTestCase):
 		self.assertFalse(bench2.memory_max)
 		self.assertFalse(bench2.memory_swap)
 
+	def test_min_bench_memory_of_release_group_is_a_floor_for_memory_limits(self):
+		bench = self._create_bench_with_n_sites_with_cpu_time(3, 5)
+		frappe.db.set_value("Server", bench.server, "set_bench_memory_limits", True)
+		server = Server("Server", bench.server)
+		group = frappe.get_doc("Release Group", bench.group)
+
+		# floor above the computed limit
+		floor = 20000
+		group.db_set("min_bench_memory", floor)
+		scale_workers()
+		bench.reload()
+		self.assertEqual(bench.memory_max, floor)
+		self.assertEqual(
+			bench.memory_high, floor - server.GUNICORN_MEMORY - server.BACKGROUND_JOB_MEMORY
+		)
+		self.assertEqual(bench.memory_swap, floor * 2)
+
+		# floor below the computed limit changes nothing
+		group.db_set("min_bench_memory", 1)
+		scale_workers()
+		bench.reload()
+		computed_high = (
+			512
+			+ bench.gunicorn_workers * server.GUNICORN_MEMORY
+			+ bench.background_workers * server.BACKGROUND_JOB_MEMORY
+		)
+		self.assertEqual(bench.memory_high, computed_high)
+		self.assertEqual(
+			bench.memory_max, computed_high + server.GUNICORN_MEMORY + server.BACKGROUND_JOB_MEMORY
+		)
+
+		# 0 disables the floor
+		group.db_set("min_bench_memory", 0)
+		scale_workers()
+		bench.reload()
+		self.assertEqual(bench.memory_high, computed_high)
+
 	@patch("press.press.doctype.team.team.frappe.enqueue_doc", new=foreground_enqueue_doc)
 	def test_workers_reallocated_on_site_unsuspend(self):
 		bench1 = self._create_bench_with_n_sites_with_cpu_time(3, 5)  # current team

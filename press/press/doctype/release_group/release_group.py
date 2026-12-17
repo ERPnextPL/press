@@ -131,6 +131,7 @@ class ReleaseGroup(Document, TagHelpers):
 		merge_all_rq_queues: DF.Check
 		merge_default_and_short_rq_queues: DF.Check
 		min_background_workers: DF.Int
+		min_bench_memory: DF.Int
 		min_gunicorn_workers: DF.Int
 		mounts: DF.Table[ReleaseGroupMount]
 		packages: DF.Table[ReleaseGroupPackage]
@@ -1959,6 +1960,38 @@ class ReleaseGroup(Document, TagHelpers):
 	def fetch_latest_app_update(self, app: str):
 		app_source = self.get_app_source(app)
 		app_source.create_release(force=True)
+
+	@dashboard_whitelist()
+	def fetch_latest_app_updates(self):
+		"""Fetch latest updates of all apps in the background.
+
+		Emits `release_group_app_updates_fetched` realtime event to the user on completion.
+		"""
+		frappe.enqueue_doc(
+			self.doctype,
+			self.name,
+			"_fetch_latest_app_updates",
+			queue="short",
+			timeout=600,
+			enqueue_after_commit=True,
+		)
+
+	def _fetch_latest_app_updates(self):
+		failed = []
+		apps = [row.app for row in self.apps]
+		for app in apps:
+			try:
+				if not self.get_app_source(app).create_release(force=True):
+					failed.append(app)
+			except Exception:
+				log_error("Fetch Latest App Updates Error", doc=self, app=app)
+				failed.append(app)
+
+		frappe.publish_realtime(
+			"release_group_app_updates_fetched",
+			message={"release_group": self.name, "total": len(apps), "failed": failed},
+			user=frappe.session.user,  # background job runs as the enqueuing user
+		)
 
 	@frappe.whitelist()
 	def archive(self):
